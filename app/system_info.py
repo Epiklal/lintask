@@ -10,6 +10,7 @@ import glob
 import json
 import os
 import platform
+import pwd
 import re
 import shlex
 import shutil
@@ -141,6 +142,96 @@ GPU_ENGINE_METRICS = ["3D", "Compute", N_("Copy"), N_("Video Encode"), N_("Video
                       "JPEG", N_("Memory Controller")]
 
 
+# How often all of /proc is searched for new GPU clients. In between, only the file
+# descriptors already known to be GPU clients are read again.
+_DRM_RESCAN_SECONDS = 5.0
+
+
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _drm_fds_of(pid_str: str) -> list[str]:
+    """The fds of one process that are DRM clients (GPU device files).
+
+    A readlink() per fd costs a fraction of opening and reading its fdinfo, and a
+    desktop easily has 10,000 fds. Only when the fd links cannot be listed is the
+    fdinfo of every fd read instead."""
+    fd_dir = f"/proc/{pid_str}/fd"
+    try:
+        fd_names = os.listdir(fd_dir)
+    except OSError:
+        fd_names = None
+    if fd_names is not None:
+        drm_fds = []
+        for fd in fd_names:
+            try:
+                if os.readlink(f"{fd_dir}/{fd}").startswith("/dev/dri/"):
+                    drm_fds.append(fd)
+            except OSError:
+                continue
+        return drm_fds
+    fdinfo_dir = f"/proc/{pid_str}/fdinfo"
+    try:
+        fd_names = os.listdir(fdinfo_dir)
+    except OSError:
+        return []
+    return [fd for fd in fd_names if "drm-driver:" in (_read_text(f"{fdinfo_dir}/{fd}") or "")]
+
+
+def _find_drm_fds() -> dict[str, list[str]]:
+    """pid -> DRM client fds of every process that has the GPU open."""
+    found: dict[str, list[str]] = {}
+    try:
+        pid_list = os.listdir("/proc")
+    except OSError:
+        return found
+    for pid_str in pid_list:
+        if pid_str.isdigit():
+            fds = _drm_fds_of(pid_str)
+            if fds:
+                found[pid_str] = fds
+    return found
+
+
+def _drm_fdinfo_by_pid(fd_map: dict[str, list[str]] | None = None):
+    """(pid, [(fd, fdinfo text), ...]) of every process with DRM clients. With `fd_map`
+    (a DrmClientCache.fd_map()) only those fds are read instead of searching /proc."""
+    if fd_map is None:
+        fd_map = _find_drm_fds()
+    for pid_str, fds in fd_map.items():
+        entries = []
+        for fd in fds:
+            content = _read_text(f"/proc/{pid_str}/fdinfo/{fd}")
+            # A closed fd whose number now belongs to another file is no client any more.
+            if content is not None and "drm-driver:" in content:
+                entries.append((fd, content))
+        if entries:
+            yield pid_str, entries
+
+
+class DrmClientCache:
+    """Remembers which fds are GPU clients, so that a poll reads only those few
+    fdinfo files and searches all of /proc only every `rescan_seconds`. A process
+    that opens the GPU shows up within that time. Owned by one thread."""
+
+    def __init__(self, rescan_seconds: float = _DRM_RESCAN_SECONDS):
+        self._rescan_seconds = rescan_seconds
+        self._fd_map: dict[str, list[str]] = {}
+        self._next_rescan: float | None = None
+
+    def fd_map(self) -> dict[str, list[str]]:
+        now = time.monotonic()
+        if self._next_rescan is None or now >= self._next_rescan:
+            self._fd_map = _find_drm_fds()
+            self._next_rescan = now + self._rescan_seconds
+        return self._fd_map
+
+
 class GpuMonitor:
     """Best-effort per-process GPU usage (core % + VRAM in MB).
 
@@ -151,11 +242,14 @@ class GpuMonitor:
     between two polls, so it only becomes meaningful after the first poll.
     """
 
+    _drm_cache: DrmClientCache | None = None  # None: search all of /proc on every poll
+
     def __init__(self):
         self._nvidia = _NVIDIA_SMI
         # pid -> (time, busy ns, xe cycles, xe total cycles)
         self._prev_busy: dict[int, tuple[float, int, int, int]] = {}
         self._backend_available = bool(self._nvidia) or self._probe_drm_fdinfo()
+        self._drm_cache = DrmClientCache()
 
     def available(self) -> bool:
         return self._backend_available
@@ -241,26 +335,14 @@ class GpuMonitor:
         now = time.monotonic()
         result: dict[int, dict] = {}
 
-        for pid_str in os.listdir("/proc"):
-            if not pid_str.isdigit():
-                continue
+        fd_map = self._drm_cache.fd_map() if self._drm_cache is not None else None
+        for pid_str, entries in _drm_fdinfo_by_pid(fd_map):
             pid = int(pid_str)
-            fdinfo_dir = f"/proc/{pid_str}/fdinfo"
-            try:
-                fd_names = os.listdir(fdinfo_dir)
-            except OSError:
-                continue
-
             vram_kib = 0.0
             busy_ns = cycles = total_cycles = 0
             found_drm = False
             seen_clients: set[str] = set()  # dedupe fds pointing at the same DRM client
-            for fd in fd_names:
-                try:
-                    with open(f"{fdinfo_dir}/{fd}") as f:
-                        content = f.read()
-                except OSError:
-                    continue
+            for fd, content in entries:
                 driver_match = _DRM_DRIVER_RE.search(content)
                 if not driver_match:
                     continue
@@ -768,31 +850,14 @@ def _numbered_sensors(hwmon_dir: str, kind: str) -> list[str]:
     return sorted(paths, key=lambda path: int(re.search(r"(\d+)_input$", path).group(1)))
 
 
-def _scan_drm_clients() -> list[tuple[str | None, dict]]:
+def _scan_drm_clients(fd_map: dict[str, list[str]] | None = None) -> list[tuple[str | None, dict]]:
     """(drm-pdev or None, _parse_drm_fdinfo counters) of every DRM client of every process,
-    deduped by client: a client opened through several fds is listed once."""
+    deduped by client: a client opened through several fds is listed once. `fd_map`: see
+    _drm_fdinfo_by_pid."""
     clients = []
-    try:
-        pid_list = os.listdir("/proc")
-    except OSError:
-        return clients
-    for pid_str in pid_list:
-        if not pid_str.isdigit():
-            continue
-        fdinfo_dir = f"/proc/{pid_str}/fdinfo"
-        try:
-            fd_names = os.listdir(fdinfo_dir)
-        except OSError:
-            continue
+    for _pid_str, entries in _drm_fdinfo_by_pid(fd_map):
         seen_clients: set[str] = set()
-        for fd in fd_names:
-            try:
-                with open(f"{fdinfo_dir}/{fd}") as f:
-                    content = f.read()
-            except OSError:
-                continue
-            if "drm-driver:" not in content:
-                continue
+        for fd, content in entries:
             pdev_match = _DRM_PDEV_RE.search(content)
             pdev = pdev_match.group(1).lower() if pdev_match else None
             client_match = _DRM_CLIENT_ID_RE.search(content)
@@ -829,9 +894,10 @@ def _sum_drm_usage(clients: list[tuple[str | None, dict]], pci_slot: str | None 
     return total
 
 
-def poll_gpus(monitors: list) -> list:
+def poll_gpus(monitors: list, drm_cache: DrmClientCache | None = None) -> list:
     """poll() of every monitor, with nvidia-smi and the /proc scan run once for all GPUs
-    instead of once per GPU: with 20 cards a round takes about a second, not 20."""
+    instead of once per GPU: with 20 cards a round takes about a second, not 20.
+    With `drm_cache` the GPU clients are read from the fds it remembers."""
     nvidia_indices = [monitor._nvidia_index for monitor in monitors
                       if getattr(monitor, "_nvidia", None)
                       and getattr(monitor, "_nvidia_index", None) is not None]
@@ -841,8 +907,8 @@ def poll_gpus(monitors: list) -> list:
         shared["nvidia_stats"] = _nvidia_query_all()
         if shared["nvidia_stats"] is not None:
             shared["nvidia_engines"] = _nvidia_engines_all(nvidia_indices) or {}
-    if sysfs_count > 1:
-        shared["drm_clients"] = _scan_drm_clients()
+    if sysfs_count > 1 or (sysfs_count and drm_cache is not None):
+        shared["drm_clients"] = _scan_drm_clients(drm_cache.fd_map() if drm_cache else None)
     snapshots = []
     for monitor in monitors:
         if getattr(monitor, "_nvidia", None):
@@ -1193,6 +1259,7 @@ class GpuSystemWorker(StoppableWorker):
         super().__init__(parent)
         self._interval = interval
         self._monitors = [GpuSystemMonitor(gpu) for gpu in list_gpus()]
+        self._drm_cache = DrmClientCache()
 
     @property
     def gpu_count(self) -> int:
@@ -1201,7 +1268,7 @@ class GpuSystemWorker(StoppableWorker):
     def run(self) -> None:
         while not self._stop_event.is_set():
             # One entry per GPU (None while a GPU cannot be read), in list_gpus() order.
-            snapshots = poll_gpus(self._monitors)
+            snapshots = poll_gpus(self._monitors, self._drm_cache)
             if self._stop_event.is_set():
                 return
             self.snapshotReady.emit(snapshots)
@@ -2035,6 +2102,19 @@ class ProcessWorker(StoppableWorker):
         self._consumed.set()
         self._procs: dict[int, psutil.Process] = {}
         self._gpu_monitor = GpuMonitor()
+        # uid -> name: psutil asks the user database again for every process and round.
+        self._usernames: dict[int, str] = {}
+
+    def _username(self, proc: psutil.Process) -> str:
+        uid = proc.uids().real
+        name = self._usernames.get(uid)
+        if name is None:
+            try:
+                name = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                name = str(uid)  # like psutil: no entry in the user database
+            self._usernames[uid] = name
+        return name
 
     def set_interval(self, seconds: float) -> None:
         self._interval = seconds
@@ -2087,7 +2167,7 @@ class ProcessWorker(StoppableWorker):
             try:
                 with proc.oneshot():
                     name = proc.name()
-                    username = proc.username()
+                    username = self._username(proc)
                     status = proc.status()
                     cpu = proc.cpu_percent(interval=None)
                     mem = proc.memory_info().rss / (1024 * 1024)

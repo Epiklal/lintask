@@ -477,6 +477,81 @@ class TestManyGpus(unittest.TestCase):
         self.assertTrue(all(snapshot is not None for snapshot in snapshots))
 
 
+class TestDrmClientCache(unittest.TestCase):
+    """GPU clients are found by fd links, and between rescans only their fdinfo is read."""
+
+    def fake_proc(self, links, fdinfo):
+        """/proc with fd symlinks `links` ({"/proc/<pid>/fd/<fd>": target}) and `fdinfo`."""
+        dirs: dict[str, list[str]] = {"/proc": ["self"]}
+        for path in links:
+            _, _, pid, _, fd = path.split("/")
+            if pid not in dirs["/proc"]:
+                dirs["/proc"].append(pid)
+            dirs.setdefault(f"/proc/{pid}/fd", []).append(fd)
+        patch_listdir, patch_open = fake_proc(fdinfo, dirs)
+
+        def fake_readlink(path):
+            if path in links:
+                return links[path]
+            raise FileNotFoundError(path)
+
+        return patch_listdir, patch_open, mock.patch.object(system_info.os, "readlink",
+                                                            fake_readlink)
+
+    def test_only_dri_fds_are_read_until_the_next_rescan(self):
+        client = "drm-driver:\tamdgpu\ndrm-client-id:\t1\ndrm-engine-gfx:\t100 ns\n"
+        links = {"/proc/10/fd/3": "/dev/dri/renderD128", "/proc/10/fd/4": "socket:[99]",
+                 "/proc/11/fd/0": "/dev/null"}
+        fdinfo = {"/proc/10/fdinfo/3": client, "/proc/12/fdinfo/5": client}
+        cache = system_info.DrmClientCache(rescan_seconds=5.0)
+        opened = []
+        patches = self.fake_proc(links, fdinfo)
+        real_read_text = system_info._read_text
+
+        def counting_read_text(path):
+            opened.append(path)
+            return real_read_text(path)
+
+        with patches[0], patches[1], patches[2], \
+                mock.patch.object(system_info, "_read_text", counting_read_text), \
+                mock.patch.object(system_info.time, "monotonic", return_value=100.0):
+            first = system_info._scan_drm_clients(cache.fd_map())
+            # A new client (pid 12) is not searched for before the rescan is due.
+            links["/proc/12/fd/5"] = "/dev/dri/renderD128"
+            second = system_info._scan_drm_clients(cache.fd_map())
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(opened, ["/proc/10/fdinfo/3"] * 2)
+
+        patches = self.fake_proc(links, fdinfo)
+        with patches[0], patches[1], patches[2], \
+                mock.patch.object(system_info.time, "monotonic", return_value=105.0):
+            third = system_info._scan_drm_clients(cache.fd_map())
+        self.assertEqual(len(third), 2)
+
+    def test_closed_client_fd_is_skipped(self):
+        links = {"/proc/10/fd/3": "/dev/dri/card0"}
+        fdinfo = {"/proc/10/fdinfo/3": "drm-driver:\tamdgpu\ndrm-client-id:\t1\n"}
+        cache = system_info.DrmClientCache()
+        patches = self.fake_proc(links, fdinfo)
+        with patches[0], patches[1], patches[2]:
+            self.assertEqual(len(system_info._scan_drm_clients(cache.fd_map())), 1)
+            # fd 3 was closed and reused for an ordinary file.
+            fdinfo["/proc/10/fdinfo/3"] = "pos:\t0\nflags:\t02\n"
+            self.assertEqual(system_info._scan_drm_clients(cache.fd_map()), [])
+
+    def test_gpu_worker_reuses_its_cache(self):
+        with tempfile.TemporaryDirectory() as drm:
+            device = make_card(drm, "card0", "amdgpu", "0000:03:00.0", vram=True)
+            monitor = GpuSystemMonitor({"backend": "sysfs", "card_path": device,
+                                        "pci_slot": "0000:03:00.0"})
+            cache = system_info.DrmClientCache()
+            with mock.patch.object(system_info, "_find_drm_fds", return_value={}) as find:
+                for _ in range(3):
+                    poll_gpus([monitor], cache)
+        find.assert_called_once()
+
+
 class FakeMonitor:
     def __init__(self, gpu):
         self.gpu = gpu
