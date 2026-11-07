@@ -324,6 +324,8 @@ GERMAN = {
         "Lintask kann nicht starten, weil Qt nicht geladen werden konnte: {error}",
     "Installed from Git: run ./install.sh again. Installed as a package: reinstall the package.":
         "Aus Git installiert: ./install.sh erneut ausführen. Als Paket installiert: Paket neu installieren.",
+    "Lintask is already running but does not respond; starting another one.":
+        "Lintask läuft bereits, antwortet aber nicht; es wird ein weiteres gestartet.",
     "Module {number}: {slot}": "Modul {number}: {slot}",
     "Module {number}": "Modul {number}",
     "Maximum capacity": "Maximale Kapazität",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import os
 import re
 from pathlib import Path
 from string import Template
@@ -1045,6 +1046,16 @@ class MainWindow(QMainWindow):
             window_on_top.set_always_on_top(self, True)
         if self._tray is not None and not self.settings.close_to_tray:
             self._tray.stop()
+
+    def show_from_second_start(self, activation_token: str = "") -> None:
+        """Lintask was started again: show this window instead of a second Lintask."""
+        if activation_token:
+            # Qt hands it to the compositor on the next activation (Wayland), so that
+            # the window may come to the front.
+            os.environ["XDG_ACTIVATION_TOKEN"] = activation_token
+        if self.isMinimized():
+            self.showNormal()
+        self.show_from_tray()
 
     def quit_app(self) -> None:
         """Ends Lintask, also when closing would only hide it in the panel."""

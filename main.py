@@ -41,14 +41,25 @@ def main() -> int:
     from app import ui_scale
     from app.main_window import MainWindow
     from app.settings import Settings
+    from app.single_instance import SingleInstance
 
+    # --tray starts with only the panel icon, e.g. from a desktop autostart entry.
+    start_in_tray = "--tray" in sys.argv[1:]
     ui_scale.apply(Settings().ui_scale)
     app = QApplication(sys.argv)
     app.setApplicationName("Lintask")
     # Matches lintask.desktop so the panel shows the right icon/name.
     app.setDesktopFileName("lintask")
-    # --tray starts with only the panel icon, e.g. from a desktop autostart entry.
-    window = MainWindow(start_in_tray="--tray" in sys.argv[1:])
+    instance = SingleInstance()
+    if not instance.acquire():
+        if start_in_tray or instance.ask_running_to_show():
+            return 0  # the running Lintask is in the panel or shows its window now
+        # The running Lintask does not answer (hung?): better a second one than none.
+        print(tr("Lintask is already running but does not respond; starting another one."),
+              file=sys.stderr)
+    window = MainWindow(start_in_tray=start_in_tray)
+    instance.showRequested.connect(window.show_from_second_start)
+    app.aboutToQuit.connect(instance.release)
     if not window.started_in_tray:
         window.show()
     return app.exec()
