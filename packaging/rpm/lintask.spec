@@ -5,7 +5,7 @@
 #     sudo zypper install ./dist/lintask-*.noarch.rpm   (openSUSE)
 # PySide6 and psutil come as system packages, so no venv is needed.
 
-%{!?pkg_version: %global pkg_version 1.2.1}
+%{!?pkg_version: %global pkg_version 1.3.0}
 
 Name:           lintask
 Version:        %{pkg_version}
@@ -126,6 +126,17 @@ fi
 %config(noreplace) %attr(600,root,root) %{_sysconfdir}/default/%{name}-server
 
 %changelog
+* Sun Dec 06 2026 Epiklal <https://github.com/Epiklal> - 1.3.0-1
+- Disk benchmark measures like CrystalDiskMark: SEQ1M Q8T1, SEQ1M Q1T1,
+  RND4K Q32T1 and RND4K Q1T1, read and write, in MB/s with IOPS and latency.
+- Share this PC: one switch in the settings lets another computer show this
+  PC's data, found with Search network and an access code.
+- Software centers show Lintask with icon, description and screenshots.
+- Keep recording the history from a panel icon, optionally starting there at login.
+- Starting Lintask again shows the running window instead of a second one.
+- End task ends the whole process tree and force-kills what survives.
+- Finding GPU clients no longer reads every open file in /proc.
+
 * Fri Nov 06 2026 Epiklal <https://github.com/Epiklal> - 1.2.1-1
 - The "Change graph to" submenu of the CPU page is no longer empty on Ubuntu.
 
