@@ -7,8 +7,10 @@ import os
 import shutil
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, Signal
+from PySide6.QtCore import QProcess, Qt, Signal
+from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QCheckBox,
     QFormLayout,
@@ -27,6 +29,8 @@ from PySide6.QtWidgets import (
 from app.hardware_setup import setup_script, terminal_command
 from app.i18n import N_, tr
 from app import login_autostart, tray, ui_scale
+from app.remote_client import DiscoveryWorker
+from app.remote_server import format_access_code
 from app.settings import Settings
 from app.themes import SCHEMES
 
@@ -91,6 +95,8 @@ class SettingsPage(QWidget):
     smartSudoEnabled = Signal(bool)
     customQssChanged = Signal(str)
     remoteConnectionChanged = Signal(bool, str, int, str)
+    shareChanged = Signal(bool)
+    shareCodeRenewRequested = Signal()
     alwaysOnTopChanged = Signal(bool)
     closeToTrayChanged = Signal(bool)
     loginAutostartChanged = Signal(bool)
@@ -189,20 +195,70 @@ class SettingsPage(QWidget):
         self.remote_enabled_check.setChecked(settings.remote_enabled)
         self.remote_host_edit = QLineEdit(settings.remote_host)
         self.remote_host_edit.setPlaceholderText(tr("127.0.0.1 or server IP"))
+        self.remote_search_button = QPushButton(tr("Search network"))
+        self.remote_search_button.setToolTip(tr(
+            "Finds computers with Lintask on which \"Share this PC\" is switched on."))
+        self.remote_search_button.clicked.connect(self._search_servers)
+        remote_host_row = QHBoxLayout()
+        remote_host_row.addWidget(self.remote_host_edit, stretch=1)
+        remote_host_row.addWidget(self.remote_search_button)
+        self.remote_found_combo = QComboBox()
+        self.remote_found_combo.setVisible(False)
+        self.remote_found_combo.activated.connect(self._use_found_server)
+        self.remote_search_status = QLabel()
+        self.remote_search_status.setWordWrap(True)
+        self.remote_search_status.setVisible(False)
         self.remote_port_spin = QSpinBox()
         self.remote_port_spin.setRange(1, 65535)
         self.remote_port_spin.setValue(settings.remote_port)
         self.remote_token_edit = QLineEdit(settings.remote_token)
-        self.remote_token_edit.setPlaceholderText(tr("Optional access token"))
+        self.remote_token_edit.setPlaceholderText(tr("Access code shown on the server"))
         self.remote_token_edit.setEchoMode(QLineEdit.Password)
         self.remote_connect_button = QPushButton(tr("Apply server connection"))
         self.remote_connect_button.clicked.connect(self._apply_remote_connection)
+        self._discovery: DiscoveryWorker | None = None
         remote_form = QFormLayout(remote_box)
         remote_form.addRow(self.remote_enabled_check)
-        remote_form.addRow(tr("Server IP:"), self.remote_host_edit)
+        remote_form.addRow(tr("Server IP:"), remote_host_row)
+        remote_form.addRow("", self.remote_found_combo)
+        remote_form.addRow("", self.remote_search_status)
         remote_form.addRow("Port:", self.remote_port_spin)
-        remote_form.addRow(tr("Access token:"), self.remote_token_edit)
+        remote_form.addRow(tr("Access code:"), self.remote_token_edit)
         remote_form.addRow(self.remote_connect_button)
+
+        share_box = QGroupBox(tr("Share this PC"))
+        self.share_check = QCheckBox(tr("Let other computers show the data of this PC"))
+        self.share_check.setChecked(settings.share_enabled)
+        self.share_check.toggled.connect(self.shareChanged.emit)
+        self.share_status = QLabel()
+        self.share_status.setWordWrap(True)
+        self.share_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.share_code_edit = QLineEdit()
+        self.share_code_edit.setReadOnly(True)
+        self.share_code_edit.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        self.share_copy_button = QPushButton(tr("Copy"))
+        self.share_copy_button.clicked.connect(self._copy_share_code)
+        self.share_new_code_button = QPushButton(tr("New code"))
+        self.share_new_code_button.setToolTip(tr(
+            "Other computers have to enter the new code; the old one stops working."))
+        self.share_new_code_button.clicked.connect(self.shareCodeRenewRequested.emit)
+        share_code_row = QHBoxLayout()
+        share_code_row.addWidget(self.share_code_edit, stretch=1)
+        share_code_row.addWidget(self.share_copy_button)
+        share_code_row.addWidget(self.share_new_code_button)
+        share_hint = QLabel(tr(
+            "On the other computer open Settings, click \"Search network\" under Remote "
+            "server and enter this code. Sharing runs as long as Lintask is open, also in "
+            "the panel; with \"Start in the panel at login\" it starts by itself. The "
+            "connection is not encrypted, so only share in your home network."))
+        share_hint.setObjectName("detailInfo")
+        share_hint.setWordWrap(True)
+        share_form = QFormLayout(share_box)
+        share_form.addRow(self.share_check)
+        share_form.addRow(tr("Status:"), self.share_status)
+        share_form.addRow(tr("Access code:"), share_code_row)
+        share_form.addRow(share_hint)
+        self.show_share_state("stopped", "", "", 0)
 
         smart_box = QGroupBox(tr("Hardware data (SMART, memory, CPU and CCD power)"))
         self.smart_setup_button = QPushButton(tr("Set up hardware data with sudo"))
@@ -248,6 +304,7 @@ class SettingsPage(QWidget):
         layout.addWidget(appearance_box)
         layout.addWidget(window_box)
         layout.addWidget(speed_box)
+        layout.addWidget(share_box)
         layout.addWidget(remote_box)
         layout.addWidget(smart_box)
         layout.addWidget(custom_qss_box)
@@ -315,6 +372,80 @@ class SettingsPage(QWidget):
         self.remoteConnectionChanged.emit(
             self.remote_enabled_check.isChecked(), host, port, token
         )
+
+    # --- Share this PC ---
+
+    def show_share_state(self, state: str, error: str, address: str, port: int) -> None:
+        """Shows what the server of "Share this PC" is doing (see app/share_server.py)."""
+        code = self.settings.share_code
+        self.share_code_edit.setText(format_access_code(code) if code else "")
+        self.share_copy_button.setEnabled(bool(code))
+        self.share_check.blockSignals(True)
+        self.share_check.setChecked(self.settings.share_enabled)
+        self.share_check.blockSignals(False)
+        if state == "running":
+            text = tr("Shared - other computers reach this PC at {address}, port {port}.",
+                      address=address, port=port)
+        elif state == "starting":
+            text = tr("Starting...")
+        elif state == "failed":
+            text = tr("Not shared: {error}", error=error)
+        else:
+            text = tr("Not shared.")
+        self.share_status.setText(text)
+
+    def _copy_share_code(self) -> None:
+        QApplication.clipboard().setText(self.share_code_edit.text())
+
+    # --- Remote server ---
+
+    def _search_servers(self) -> None:
+        if self._discovery is not None:
+            return
+        self.remote_search_button.setEnabled(False)
+        self.remote_search_status.setText(tr("Searching the network..."))
+        self.remote_search_status.setVisible(True)
+        self._discovery = DiscoveryWorker(self.remote_port_spin.value(), self)
+        self._discovery.serversFound.connect(self._on_servers_found)
+        self._discovery.start()
+
+    def _on_servers_found(self, servers: list) -> None:
+        if self._discovery is not None:
+            self._discovery.wait()
+            self._discovery.deleteLater()
+            self._discovery = None
+        self.remote_search_button.setEnabled(True)
+        self.remote_search_status.setVisible(True)
+        combo = self.remote_found_combo
+        combo.clear()
+        if not servers:
+            combo.setVisible(False)
+            self.remote_search_status.setText(tr(
+                "No Lintask found. Switch on \"Share this PC\" in the settings of the other "
+                "computer, then search again."))
+            return
+        for server in servers:
+            combo.addItem(f"{server['name']} ({server['host']})", server)
+        combo.setVisible(len(servers) > 1)
+        self._use_found_server(0)
+
+    def _use_found_server(self, index: int) -> None:
+        server = self.remote_found_combo.itemData(index)
+        if not server:
+            return
+        self.remote_host_edit.setText(server["host"])
+        self.remote_port_spin.setValue(server["port"])
+        self.remote_enabled_check.setChecked(True)
+        self.remote_search_status.setText(tr(
+            "Found {name}. Enter the access code shown there and click \"Apply server "
+            "connection\".", name=server["name"]))
+        self.remote_token_edit.setFocus()
+
+    def shutdown(self) -> None:
+        if self._discovery is not None:
+            self._discovery.serversFound.disconnect(self._on_servers_found)
+            self._discovery.wait(3000)
+            self._discovery = None
 
     def _apply_custom_qss(self) -> None:
         qss = self.custom_qss_edit.toPlainText()

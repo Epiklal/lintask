@@ -201,6 +201,34 @@ class Settings:
         self._restrict_permissions()
 
     @property
+    def share_enabled(self) -> bool:
+        """"Share this PC": the window runs a server for other computers."""
+        return self._store.value("share_enabled", False, type=bool)
+
+    @share_enabled.setter
+    def share_enabled(self, value: bool) -> None:
+        self._store.setValue("share_enabled", value)
+
+    @property
+    def share_port(self) -> int:
+        return self._store.value("share_port", DEFAULT_REMOTE_PORT, type=int)
+
+    @share_port.setter
+    def share_port(self, value: int) -> None:
+        self._store.setValue("share_port", value)
+
+    @property
+    def share_code(self) -> str:
+        """The access code of that server; it stays the same until a new one is made."""
+        return self._store.value("share_code", "", type=str)
+
+    @share_code.setter
+    def share_code(self, value: str) -> None:
+        self._store.setValue("share_code", value)
+        self._store.sync()
+        self._restrict_permissions()
+
+    @property
     def smart_sudo_enabled(self) -> bool:
         return self._store.value("smart_sudo_enabled", False, type=bool)
 

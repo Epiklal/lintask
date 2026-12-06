@@ -147,6 +147,8 @@ are example data.
   worked out per screen; a fixed size can be set in the settings.
 - **Always on top** (also on KDE Plasma Wayland) and a **default start page**; window
   size, position and the CPU view are remembered.
+- **Share this PC**: one switch in the settings lets another computer with Lintask
+  show this PC's data; the other computer finds it with **Search network**.
 - **Server mode**: monitor a headless machine over the network, protected by an
   access token.
 - **Customizable**: refresh rates, column widths and row height are remembered, and
@@ -424,6 +426,8 @@ The package installs:
 | `/usr/share/lintask/` | The application (`main.py`, `app/`, `pages/`, `widgets/`), byte-compiled on installation |
 | `/usr/bin/lintask` | Launcher; `lintask --server` starts the server mode |
 | `/usr/share/applications/lintask.desktop` | Menu entry **Lintask** |
+| `/usr/share/icons/hicolor/scalable/apps/lintask.svg` | Icon of the menu entry |
+| `/usr/share/metainfo/io.github.epiklal.lintask.metainfo.xml` | AppStream data: KDE Discover and GNOME Software list Lintask with description and screenshots |
 | `/usr/libexec/lintask/lintask-smartctl` | Helper for SMART and RAM data, *Move to swap* and emptying the cache; **Set up hardware data with sudo** then only adds the sudo rule and the udev rule |
 | `/usr/libexec/lintask/setup-venv` | Sets up PySide6 (system packages or `/opt/lintask/venv`); runs automatically during installation |
 | `/opt/lintask/venv/` | Only on Ubuntu/Linux Mint: virtual environment with PySide6 from PyPI; removed together with the package |
@@ -435,6 +439,12 @@ Your settings stay in `~/.config/Lintask/TaskManager.conf`, as with the
 installer script. If you used `./install.sh` on the same machine before, remove its
 menu entry (`rm ~/.local/share/applications/lintask.desktop`) so that the menu
 starts the packaged version.
+
+**Software center:** opening the `.deb` file in KDE Discover or GNOME Software shows
+Lintask with its description and screenshots, and once installed, it appears under
+*Installed* there and can be removed from there. Searching for Lintask in a software
+center *before* installing only works for packages from a repository; Lintask is
+not in the distributions' repositories yet.
 
 ### Arch package (PKGBUILD)
 
@@ -471,6 +481,7 @@ The installed layout matches the Debian package, with these differences:
 
 | Path | Content |
 | --- | --- |
+| `/usr/share/icons/hicolor/scalable/apps/lintask.svg`, `/usr/share/metainfo/io.github.epiklal.lintask.metainfo.xml` | Icon of the menu entry and AppStream data for software centers |
 | `/usr/lib/lintask/lintask-smartctl` | Helper for SMART and RAM data, *Move to swap* and emptying the cache (the .deb uses `/usr/libexec/`); **Set up hardware data with sudo** then only adds the sudo rule and the udev rule |
 | `/usr/lib/systemd/system/lintask-server.service` | systemd service for the server mode, not enabled by default |
 | `/etc/default/lintask-server` | Options for that service, e.g. the token; readable by root only (mode 600), kept as a `.pacsave` file on removal |
@@ -1032,6 +1043,27 @@ The same program can run **headless on a server** (no desktop needed) and send i
 data to the desktop application on another computer. This is useful for a home
 server, NAS or VM.
 
+### The easy way: Share this PC
+
+Between two computers with a desktop, for example your PC and your laptop, you need
+no terminal, no sudo and no service:
+
+1. On the PC: **Settings → Share this PC** → switch on **Let other computers show the
+   data of this PC**. The page shows the address and an access code such as
+   `BK2E-BAS7-YFZ9-TJDH`. The code stays the same until you click **New code**.
+2. On the laptop: **Settings → Remote server** → **Search network**. The PC is found and
+   filled in; enter the access code (case and dashes don't matter) and click
+   **Apply server connection**.
+
+The server runs as your own user as long as Lintask is open on the PC, also when it is
+closed to the panel (switching sharing on also switches on **Keep running in the panel
+when closed**). With **Start in the panel at login** the PC is shared again after every
+restart. It is the same server as `lintask --server`, started as a separate process,
+so the window stays responsive while another computer watches. The connection is not
+encrypted: share only in your home network.
+
+For a machine without a desktop, use the server mode below.
+
 ### 1. Install on the server
 
 Install exactly as on the desktop: on Debian/Ubuntu/Mint download the `.deb` from
@@ -1070,12 +1102,14 @@ Press Ctrl+C to quit
 | `--token TOKEN` | *random* | Use your own access token instead of a random one. Visible to all users in the process list, so prefer the environment variable `LINTASK_SERVER_TOKEN` |
 | `--generate-token` | *(default behavior)* | Generate a random token; kept for compatibility |
 | `--no-history` | off | Don't record a history (the service records to `/var/lib/lintask/history.sqlite3`) |
+| `--no-discovery` | off | Don't answer **Search network** of other computers (UDP broadcast on the same port number) |
 | `--no-auth` | off | Start **without** a token. Anyone who can reach the port can read all data and start benchmarks - only for trusted networks |
 
 Without a token of your own, a **new random token is generated on every start**. For a server
 that runs permanently, use a fixed token (see step 4).
 
-If a firewall is active, open the port, e.g. `sudo ufw allow 8765/tcp`.
+If a firewall is active, open the port, e.g. `sudo ufw allow 8765/tcp`, and for
+**Search network** also `sudo ufw allow 8765/udp`.
 
 ### 3. Connect from the desktop
 
@@ -1343,6 +1377,11 @@ preferences are stored outside the repository in the current user's Qt settings
 directory.
 
 ### Releasing a new version
+
+Before tagging, raise `BASE_VERSION` in the build scripts and add a
+`<release version="…" date="…"/>` line at the top of `<releases>` in
+`packaging/io.github.epiklal.lintask.metainfo.xml` (software centers show it as the
+version history; `tests/test_packaging.py` fails while it is missing).
 
 Push a tag that starts with `v`. GitHub Actions then builds every package with the
 tag as version and tests it before anything is published:

@@ -2,19 +2,24 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import ctypes.util
 import ipaddress
 import json
 import os
 import secrets
+import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import traceback
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from app.discovery import DiscoveryResponder
 from app.history import HistoryService, parse_range_query
 from app.i18n import N_, language_override, tr
 
@@ -32,6 +37,27 @@ SNAPSHOT_CACHE_SECONDS = 0.25
 # Read instead of --token, because a command line is visible to every user in `ps`.
 TOKEN_ENV = "LINTASK_SERVER_TOKEN"
 MIN_TOKEN_LENGTH = 16
+# Access codes of a server started from the window: easy to read out and type on the
+# other computer (no 0/O or 1/I), 16 characters of 32 = 80 bits.
+ACCESS_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+ACCESS_CODE_LENGTH = 16
+# A server started from the window prints this once it accepts connections.
+READY_LINE = "LINTASK-SERVER-READY"
+EXIT_PORT_IN_USE = 3
+
+
+def new_access_code() -> str:
+    return "".join(secrets.choice(ACCESS_CODE_ALPHABET) for _ in range(ACCESS_CODE_LENGTH))
+
+
+def normalize_access_code(text: str) -> str:
+    """An access code as typed, in any case and with or without dashes and spaces."""
+    return "".join(text.split()).replace("-", "").upper()
+
+
+def format_access_code(code: str) -> str:
+    """ABCD-EFGH-JKLM-NPQR: groups of four are easier to read out and compare."""
+    return "-".join(code[index:index + 4] for index in range(0, len(code), 4))
 
 
 class BenchmarkBusyError(Exception):
@@ -120,6 +146,8 @@ class MonitoringHandler(BaseHTTPRequestHandler):
     token: str | None
     benchmark: object
     history: object = None
+    # The token is an access code: case, dashes and spaces of what is sent don't count.
+    accept_codes = False
     # Slow or idle clients can't hold a server thread forever.
     timeout = 30
 
@@ -128,6 +156,8 @@ class MonitoringHandler(BaseHTTPRequestHandler):
         if not token:
             return True  # only when started with --no-auth
         supplied = self.headers.get("Authorization", "")
+        if type(self).accept_codes and supplied.startswith("Bearer "):
+            supplied = "Bearer " + normalize_access_code(supplied[len("Bearer "):])
         # Constant-time comparison, so the token can't be guessed byte by byte.
         return secrets.compare_digest(supplied.encode("utf-8", "replace"),
                                       f"Bearer {token}".encode("utf-8"))
@@ -216,9 +246,32 @@ class MonitoringHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def _stop_on_signal(_signal_number, _frame) -> None:
+    # Ends serve_forever() the same way as Ctrl+C, so everything is closed cleanly.
+    raise KeyboardInterrupt
+
+
+def _exit_with_parent() -> None:
+    """A server started from the window ends with it, also when the window crashes."""
+    parent = os.getppid()
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+    if os.getppid() != parent:  # the window ended before prctl
+        raise SystemExit(0)
+
+
 def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
                token: str | None = None, show_token: bool = True,
-               record_history: bool = True) -> None:
+               record_history: bool = True, discovery: bool = True,
+               managed: bool = False) -> None:
+    """managed: started by the Lintask window, which records the history itself, ends
+    the server with SIGTERM and gave it an access code instead of a token."""
+    if managed:
+        _exit_with_parent()
+        signal.signal(signal.SIGTERM, _stop_on_signal)
     from app.system_info import (
         AutostartEntry,
         CcdPowerMonitor,
@@ -286,11 +339,19 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
     MonitoringHandler.snapshot = shared_snapshot(full_snapshot)
     MonitoringHandler.benchmark = make_benchmark_runner(list_physical_disks, BenchmarkWorker)
     MonitoringHandler.token = token
-    server = ThreadingHTTPServer((host, port), MonitoringHandler)
+    MonitoringHandler.accept_codes = managed
+    try:
+        server = ThreadingHTTPServer((host, port), MonitoringHandler)
+    except OSError as error:
+        print(tr("The server could not use port {port}: {error}", port=port,
+                 error=error.strerror or error), file=sys.stderr, flush=True)
+        raise SystemExit(EXIT_PORT_IN_USE) from None
     # After the port is ours: a server that can't start must not leave a recorder behind.
-    history = HistoryService() if record_history else None
+    # The window records the history itself, its server only reads the same file.
+    history = HistoryService(recording=not managed) if record_history else None
     MonitoringHandler.history = history.store if history else None
-    display_host = host if host not in ("0.0.0.0", "::") else _local_ip()
+    responder = _start_discovery(host, port) if discovery else None
+    display_host = host if host not in ("0.0.0.0", "::") else local_ip()
     print(tr("Lintask server running on http://{host}:{port}", host=display_host, port=port), flush=True)
     if token and show_token:
         print(tr("Access token: {token}", token=token), flush=True)
@@ -303,19 +364,43 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
               flush=True)
     for warning in startup_warnings(host, token):
         print(warning, flush=True)
-    print(tr("Press Ctrl+C to quit"), flush=True)
+    if managed:
+        print(READY_LINE, flush=True)
+    else:
+        print(tr("Press Ctrl+C to quit"), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print(tr("\nServer is shutting down."), flush=True)
     finally:
         server.server_close()
+        if responder:
+            responder.stop()
         if history:
             MonitoringHandler.history = None
             history.shutdown()
 
 
-def _local_ip() -> str:
+def _start_discovery(host: str, port: int) -> DiscoveryResponder | None:
+    """Lets other computers find this server, unless it only listens on this computer."""
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        if host == "localhost":
+            return None
+    try:
+        responder = DiscoveryResponder(port)
+    except OSError as error:
+        print(tr("Other computers can't search for this server: {error}",
+                 error=error.strerror or error), flush=True)
+        return None
+    responder.start()
+    return responder
+
+
+def local_ip() -> str:
+    """The address other computers in the network most likely reach this one at."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.connect(("192.0.2.1", 80))
@@ -337,6 +422,10 @@ def server_from_args(argv: list[str] | None = None) -> None:
                         help=tr("Start without an access token (only on trusted networks!)"))
     parser.add_argument("--no-history", action="store_true",
                         help=tr("Do not record a history of the system values"))
+    parser.add_argument("--no-discovery", action="store_true",
+                        help=tr("Do not answer when another computer searches the network"))
+    # Used by the Lintask window for its "Share this PC" switch.
+    parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     # Removed in any case, so the programs the server starts don't inherit it.
     env_token = os.environ.pop(TOKEN_ENV, "")
@@ -347,5 +436,10 @@ def server_from_args(argv: list[str] | None = None) -> None:
     own_token = args.token or env_token
     # A token is always required unless explicitly disabled.
     token = None if args.no_auth else (own_token or secrets.token_urlsafe(24))
+    if args.managed and not own_token:
+        parser.error(tr("--managed needs an access code in {variable}", variable=TOKEN_ENV))
+    if args.managed:
+        own_token = token = normalize_access_code(own_token)
     run_server(args.host, args.port, token, show_token=not own_token,
-               record_history=not args.no_history)
+               record_history=not args.no_history, discovery=not args.no_discovery,
+               managed=args.managed)

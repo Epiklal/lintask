@@ -376,6 +376,55 @@ class TestArchPackage(unittest.TestCase):
         self.assertIn("'ttf-font'", (REPO / "packaging" / "arch" / "PKGBUILD").read_text())
 
 
+METAINFO = REPO / "packaging" / "io.github.epiklal.lintask.metainfo.xml"
+
+
+class TestSoftwareCenterData(unittest.TestCase):
+    """Menu icon and AppStream data, which Discover and GNOME Software show."""
+
+    def root(self):
+        import xml.etree.ElementTree as ET
+        return ET.parse(METAINFO).getroot()
+
+    def test_id_matches_the_file_name_and_launches_the_menu_entry(self):
+        root = self.root()
+        self.assertEqual(METAINFO.name, root.findtext("id") + ".metainfo.xml")
+        self.assertEqual(root.find("launchable").text, "lintask.desktop")
+        self.assertEqual(root.find("provides/binary").text, "lintask")
+
+    def test_newest_release_is_the_packaged_version(self):
+        base = re.search(r"^BASE_VERSION=(\S+)$", (REPO / "build-deb.sh").read_text(),
+                         re.MULTILINE).group(1)
+        releases = [release.get("version") for release in self.root().iter("release")]
+        self.assertEqual(releases[0], base, "add a <release> to the metainfo file")
+        versions = [tuple(map(int, version.split("."))) for version in releases]
+        self.assertEqual(versions, sorted(versions, reverse=True))
+
+    def test_screenshots_exist_in_the_repository(self):
+        prefix = "https://raw.githubusercontent.com/Epiklal/lintask/main/"
+        for image in self.root().iter("image"):
+            with self.subTest(image=image.text):
+                self.assertTrue(image.text.startswith(prefix))
+                self.assertTrue((REPO / image.text[len(prefix):]).is_file())
+
+    @unittest.skipUnless(shutil.which("appstreamcli"), "appstreamcli is not installed")
+    def test_appstream_validator_accepts_it(self):
+        result = subprocess.run(["appstreamcli", "validate", "--no-net", "--pedantic", METAINFO],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_every_package_installs_icon_and_metainfo(self):
+        for script in ("build-deb.sh", "packaging/rpm/lintask.spec", "packaging/arch/PKGBUILD"):
+            text = (REPO / script).read_text()
+            with self.subTest(script=script):
+                self.assertIn("packaging/icons/lintask.svg", text)
+                self.assertIn("icons/hicolor/scalable/apps/", text)
+                self.assertRegex(text, r"s\|\^Icon=\.\*\|Icon=")
+                self.assertIn("metainfo", text)
+        self.assertIn("io.github.epiklal.lintask.metainfo.xml",
+                      (REPO / "build-rpm.sh").read_text())
+
+
 class TestServerUnit(unittest.TestCase):
     def test_options_under_the_old_name_keep_working(self):
         unit = (DEBIAN / "lintask-server.service").read_text()

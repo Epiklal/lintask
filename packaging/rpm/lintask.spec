@@ -66,9 +66,13 @@ install -Dm755 scripts/lintask-smartctl %{buildroot}%{_libexecdir}/%{name}/linta
 
 # Menu entry: same template as install.sh, only with the launcher from /usr/bin.
 install -d %{buildroot}%{_datadir}/applications
-sed -e 's|^Exec=.*|TryExec=lintask\nExec=lintask|' lintask.desktop.in \
+sed -e 's|^Exec=.*|TryExec=lintask\nExec=lintask|' -e 's|^Icon=.*|Icon=%{name}|' lintask.desktop.in \
     > %{buildroot}%{_datadir}/applications/%{name}.desktop
 chmod 644 %{buildroot}%{_datadir}/applications/%{name}.desktop
+install -Dm644 packaging/icons/lintask.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
+# AppStream data for software centers (GNOME Software, Discover).
+install -Dm644 packaging/io.github.epiklal.lintask.metainfo.xml \
+    %{buildroot}%{_datadir}/metainfo/io.github.epiklal.lintask.metainfo.xml
 
 # Remote monitoring as a systemd service (optional, see %%post).
 install -Dm644 packaging/debian/lintask-server.service \
@@ -116,6 +120,8 @@ fi
 %{_datadir}/%{name}
 %{_libexecdir}/%{name}
 %{_datadir}/applications/%{name}.desktop
+%{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
+%{_datadir}/metainfo/io.github.epiklal.lintask.metainfo.xml
 /usr/lib/systemd/system/lintask-server.service
 %config(noreplace) %attr(600,root,root) %{_sysconfdir}/default/%{name}-server
 

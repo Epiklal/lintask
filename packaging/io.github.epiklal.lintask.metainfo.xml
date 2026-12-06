@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream data: lets software centers (KDE Discover, GNOME Software) show Lintask
+     with its description and screenshots. Installed to /usr/share/metainfo/.
+     Add a <release> for every new version (tests/test_packaging.py checks it). -->
+<component type="desktop-application">
+  <id>io.github.epiklal.lintask</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+
+  <name>Lintask</name>
+  <summary>Task manager with the look of Windows 10 and 11</summary>
+  <summary xml:lang="de">Task-Manager im Stil von Windows 10 und 11</summary>
+
+  <developer id="io.github.epiklal">
+    <name>ketchupboy</name>
+  </developer>
+
+  <description>
+    <p>
+      Lintask is a native Linux system monitor that looks and feels like the Windows
+      Task Manager. Choose the classic Windows 10 or the modern Windows 11 look, a light,
+      dark or one of nine color schemes.
+    </p>
+    <p xml:lang="de">
+      Lintask ist eine Systemüberwachung für Linux, die aussieht und sich bedient wie der
+      Task-Manager von Windows. Zur Wahl stehen das klassische Windows-10- und das moderne
+      Windows-11-Design, hell, dunkel oder eines von neun Farbschemata.
+    </p>
+    <ul>
+      <li>Processes with CPU, memory, swap and GPU usage, grouped by application</li>
+      <li xml:lang="de">Prozesse mit CPU-, Speicher-, Auslagerungs- und GPU-Last, nach Anwendung gruppiert</li>
+      <li>Performance graphs for CPU, memory, disks, network and every GPU</li>
+      <li xml:lang="de">Leistungsgraphen für CPU, Arbeitsspeicher, Datenträger, Netzwerk und jede GPU</li>
+      <li>On AMD Ryzen, Threadripper and EPYC: temperature, load, clock and power of each CCD</li>
+      <li xml:lang="de">Bei AMD Ryzen, Threadripper und EPYC: Temperatur, Last, Takt und Leistung jedes CCDs</li>
+      <li>Sensors, services, Docker containers and autostart entries</li>
+      <li xml:lang="de">Sensoren, Dienste, Docker-Container und Autostart-Einträge</li>
+      <li>A history of up to a year, recorded even while only the panel icon runs</li>
+      <li xml:lang="de">Ein Verlauf von bis zu einem Jahr, aufgezeichnet auch, wenn nur das Panel-Symbol läuft</li>
+      <li>Hardware benchmarks and remote monitoring of headless servers</li>
+      <li xml:lang="de">Hardware-Benchmarks und Fernüberwachung von Servern ohne Bildschirm</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">lintask.desktop</launchable>
+  <provides>
+    <binary>lintask</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/Epiklal/lintask</url>
+  <url type="bugtracker">https://github.com/Epiklal/lintask/issues</url>
+  <url type="vcs-browser">https://github.com/Epiklal/lintask</url>
+
+  <categories>
+    <category>System</category>
+    <category>Monitor</category>
+  </categories>
+  <keywords>
+    <keyword>task manager</keyword>
+    <keyword>taskmanager</keyword>
+    <keyword>taskmgr</keyword>
+    <keyword>WinTaskManager</keyword>
+    <keyword>system monitor</keyword>
+    <keyword>processes</keyword>
+    <keyword>CPU</keyword>
+    <keyword>GPU</keyword>
+    <keyword xml:lang="de">Task-Manager</keyword>
+    <keyword xml:lang="de">Systemüberwachung</keyword>
+    <keyword xml:lang="de">Prozesse</keyword>
+  </keywords>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Windows 11 design: the CPU split into its CCDs</caption>
+      <caption xml:lang="de">Windows-11-Design: die CPU nach CCDs aufgeteilt</caption>
+      <image>https://raw.githubusercontent.com/Epiklal/lintask/main/docs/screenshots/win11-dark-cpu-ccds.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Processes</caption>
+      <caption xml:lang="de">Prozesse</caption>
+      <image>https://raw.githubusercontent.com/Epiklal/lintask/main/docs/screenshots/win11-light-processes.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Windows 10 design: GPU</caption>
+      <caption xml:lang="de">Windows-10-Design: GPU</caption>
+      <image>https://raw.githubusercontent.com/Epiklal/lintask/main/docs/screenshots/win10-dark-gpu.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>History</caption>
+      <caption xml:lang="de">Verlauf</caption>
+      <image>https://raw.githubusercontent.com/Epiklal/lintask/main/docs/screenshots/win10-dark-history.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Sensors</caption>
+      <caption xml:lang="de">Sensoren</caption>
+      <image>https://raw.githubusercontent.com/Epiklal/lintask/main/docs/screenshots/win11-dark-sensors.png</image>
+    </screenshot>
+  </screenshots>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#4cc2ff</color>
+    <color type="primary" scheme_preference="dark">#0f6cbd</color>
+  </branding>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="1.2.1" date="2026-11-06"/>
+    <release version="1.2.0" date="2026-11-06"/>
+    <release version="1.1.3" date="2026-11-04"/>
+    <release version="1.1.2" date="2026-11-04"/>
+    <release version="1.1.1" date="2026-10-31"/>
+    <release version="1.1.0" date="2026-10-31"/>
+    <release version="1.0.1" date="2026-10-26"/>
+    <release version="1.0.0" date="2026-10-25"/>
+  </releases>
+</component>

@@ -16,6 +16,7 @@ MAINTAINER="${MAINTAINER:-ketchupboy <ketchupboy@ketchuppc.fritz.box>}"
 SRC=packaging/debian
 STAGE=build/deb
 OUT_DIR=dist
+METAINFO=io.github.epiklal.lintask.metainfo.xml
 
 if [[ -n "${1:-}" ]]; then
     VERSION="$1"
@@ -35,6 +36,7 @@ if dpkg --help 2>&1 | grep -q -- '--validate-version'; then
     dpkg --validate-version "$VERSION"
 fi
 for f in main.py app pages widgets scripts/lintask-smartctl lintask.desktop.in \
+         packaging/icons/lintask.svg "packaging/$METAINFO" \
          "$SRC/control.in" "$SRC/postinst" "$SRC/prerm" "$SRC/postrm" "$SRC/lintask" "$SRC/setup-venv" "$SRC/migrate-wintaskmanager" \
          "$SRC/lintask-server.service" "$SRC/lintask-server.default" "$SRC/copyright"; do
     [[ -e "$f" ]] || { echo "Missing: $f" >&2; exit 1; }
@@ -43,6 +45,7 @@ done
 echo "== Building $DEB =="
 rm -rf "$STAGE"
 mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/$PKG" "$STAGE/usr/share/applications" \
+         "$STAGE/usr/share/icons/hicolor/scalable/apps" "$STAGE/usr/share/metainfo" \
          "$STAGE/usr/share/doc/$PKG" "$STAGE/usr/libexec/$PKG" "$STAGE/usr/lib/systemd/system" \
          "$STAGE/etc/default"
 
@@ -63,9 +66,14 @@ install -m 0644 "$SRC/lintask-server.service" "$STAGE/usr/lib/systemd/system/"
 install -m 0600 "$SRC/lintask-server.default" "$STAGE/etc/default/$PKG-server"
 echo "/etc/default/$PKG-server" > "$STAGE/DEBIAN/conffiles"
 
-# Menu entry: same template as install.sh, only with the launcher from /usr/bin.
-sed -e 's|^Exec=.*|TryExec=lintask\nExec=lintask|' lintask.desktop.in \
+# Menu entry: same template as install.sh, only with the launcher from /usr/bin and
+# Lintask's own icon instead of the generic one of the theme.
+sed -e 's|^Exec=.*|TryExec=lintask\nExec=lintask|' -e "s|^Icon=.*|Icon=$PKG|" lintask.desktop.in \
     > "$STAGE/usr/share/applications/$PKG.desktop"
+install -m 0644 packaging/icons/lintask.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/$PKG.svg"
+# AppStream data: software centers such as Discover show Lintask with description
+# and screenshots, also when the .deb file is opened in them.
+install -m 0644 "packaging/$METAINFO" "$STAGE/usr/share/metainfo/$METAINFO"
 
 # Documentation
 gzip -9n -c README.md > "$STAGE/usr/share/doc/$PKG/README.md.gz"

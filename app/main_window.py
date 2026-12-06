@@ -26,7 +26,9 @@ from PySide6.QtWidgets import (
 
 from app.history import HistoryService
 from app.i18n import set_language, tr
+from app.remote_server import new_access_code
 from app.settings import Settings
+from app.share_server import ShareServer
 from app import login_autostart, tray, window_on_top
 from pages.autostart_page import AutostartPage
 from pages.benchmarks_page import BenchmarksPage
@@ -840,6 +842,11 @@ class MainWindow(QMainWindow):
         # Outside _build_ui: recording goes on while a language change rebuilds the pages
         # and while Lintask sits in the panel without any page.
         self.history = HistoryService(recording=self.settings.history_enabled)
+        # Also outside _build_ui: sharing goes on in the panel and across a language change.
+        self.share_server = ShareServer(self)
+        self.share_server.stateChanged.connect(self._show_share_state)
+        if self.settings.share_enabled:
+            self._start_sharing()
         self._tray: tray.TrayIcon | None = None
         self._ui_built = False
         self._quitting = False
@@ -952,6 +959,9 @@ class MainWindow(QMainWindow):
             self.history_page.set_remote_connection
         )
         self.performance_page.remoteSnapshotReady.connect(self._apply_remote_snapshot)
+        self.settings_page.shareChanged.connect(self._set_sharing)
+        self.settings_page.shareCodeRenewRequested.connect(self._renew_share_code)
+        self._show_share_state()
 
         self.processes_page.set_refresh_interval(self.settings.process_interval_ms / 1000)
         self.performance_page.set_refresh_interval(self.settings.performance_interval_ms)
@@ -994,6 +1004,38 @@ class MainWindow(QMainWindow):
         self.setMenuBar(QMenuBar())
         self.setStatusBar(QStatusBar())
         self._ui_built = False
+
+    # --- Share this PC ---
+
+    def _start_sharing(self) -> None:
+        if not self.settings.share_code:
+            self.settings.share_code = new_access_code()
+        self.share_server.start(self.settings.share_port, self.settings.share_code)
+
+    def _set_sharing(self, enabled: bool) -> None:
+        self.settings.share_enabled = enabled
+        if enabled:
+            self._start_sharing()
+            # Closing the window must not end the sharing without notice.
+            if not self.settings.close_to_tray and tray.tray_available():
+                self._set_close_to_tray(True)
+        else:
+            self.share_server.stop()
+        self._show_share_state()
+
+    def _renew_share_code(self) -> None:
+        self.settings.share_code = new_access_code()
+        if self.settings.share_enabled:
+            self._start_sharing()
+        self._show_share_state()
+
+    def _show_share_state(self) -> None:
+        # No page while Lintask sits in the panel or before the first _build_ui.
+        page = getattr(self, "settings_page", None)
+        if page is None:
+            return
+        server = self.share_server
+        page.show_share_state(server.state, server.error, server.address, server.port)
 
     # --- Panel (system tray) ---
 
@@ -1279,9 +1321,12 @@ class MainWindow(QMainWindow):
         if self._tray is not None:
             self._tray.stop()
         window_on_top.release()
+        # Before the history: the server reads the history file.
+        self.share_server.stop()
         self.history.shutdown()
 
     def _shut_down_pages(self) -> None:
+        self.settings_page.shutdown()
         self.processes_page.shutdown()
         self.performance_page.shutdown()
         self.memory_page.shutdown()

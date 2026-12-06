@@ -49,6 +49,17 @@ jobs:
           test -f /usr/lib/systemd/system/lintask-server.service
           test -L /usr/bin/wintaskmanager
 
+      - name: Check menu entry and software center data
+        run: |
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
+          desktop-file-validate /usr/share/applications/lintask.desktop
+          grep -qx 'Icon=lintask' /usr/share/applications/lintask.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/lintask.svg
+          appstreamcli validate --no-net /usr/share/metainfo/io.github.epiklal.lintask.metainfo.xml
+          # The software center's view of the installed system must know Lintask.
+          appstreamcli refresh-cache --force
+          appstreamcli get io.github.epiklal.lintask
+
       - name: Start the application headless
         env:
           QT_QPA_PLATFORM: offscreen

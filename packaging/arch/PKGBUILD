@@ -60,9 +60,14 @@ package() {
 
     # Menu entry: same template as install.sh, only with the launcher from /usr/bin.
     install -d "$pkgdir/usr/share/applications"
-    sed -e 's|^Exec=.*|TryExec=lintask\nExec=lintask|' "$repo/lintask.desktop.in" \
-        > "$pkgdir/usr/share/applications/$pkgname.desktop"
+    sed -e 's|^Exec=.*|TryExec=lintask\nExec=lintask|' -e "s|^Icon=.*|Icon=$pkgname|" \
+        "$repo/lintask.desktop.in" > "$pkgdir/usr/share/applications/$pkgname.desktop"
     chmod 644 "$pkgdir/usr/share/applications/$pkgname.desktop"
+    install -Dm644 "$repo/packaging/icons/lintask.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
+    # AppStream data for software centers (Discover, GNOME Software).
+    install -Dm644 "$repo/packaging/io.github.epiklal.lintask.metainfo.xml" \
+        "$pkgdir/usr/share/metainfo/io.github.epiklal.lintask.metainfo.xml"
 
     # Remote monitoring as a systemd service (optional, see the .install notes).
     install -Dm644 "$repo/packaging/debian/lintask-server.service" \

@@ -12,6 +12,7 @@ import urllib.request
 
 from PySide6.QtCore import QThread, Signal
 
+from app.discovery import discover_servers
 from app.history import validate_payload
 from app.i18n import current_language, tr
 
@@ -68,6 +69,22 @@ def fetch_history(host: str, port: int, token: str, seconds: int, timeout: float
         return validate_payload(json.loads(body.decode("utf-8")))
     except (ValueError, RecursionError):
         raise ValueError(tr("The server sent an invalid history")) from None
+
+
+class DiscoveryWorker(QThread):
+    """Searches the network for Lintask servers once and reports what answered."""
+    serversFound = Signal(list)
+
+    def __init__(self, port: int, parent=None):
+        super().__init__(parent)
+        self.port = port
+
+    def run(self) -> None:
+        try:
+            servers = discover_servers(self.port)
+        except OSError:
+            servers = []
+        self.serversFound.emit(servers)
 
 
 class RemoteSnapshotWorker(QThread):
