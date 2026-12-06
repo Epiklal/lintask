@@ -38,6 +38,60 @@ _BENCHMARKS = {
     "disk": (N_("Disk"), "fio"),
 }
 
+# CrystalDiskMark's default profile: name, block size, queue depth (one thread each).
+# All reads run first, then all writes, as CrystalDiskMark does with "All".
+DISK_TESTS = (
+    ("SEQ1M Q8T1", "1M", 8, False),
+    ("SEQ1M Q1T1", "1M", 1, False),
+    ("RND4K Q32T1", "4k", 32, True),
+    ("RND4K Q1T1", "4k", 1, True),
+)
+DISK_SIZES_MIB = (256, 512, 1024, 2048, 4096)
+DEFAULT_DISK_SIZE_MIB = 1024
+# Like CrystalDiskMark: every test runs this often for DISK_SECONDS_PER_RUN, the best run counts.
+DEFAULT_DISK_RUNS = 5
+MAX_DISK_RUNS = 9
+DISK_SECONDS_PER_RUN = 5
+# The slowest disk the timeouts allow for (an old USB stick), in MB/s.
+_SLOWEST_DISK_MB_S = 5
+
+
+def format_size_mib(size_mib: int) -> str:
+    return f"{size_mib // 1024} GiB" if size_mib % 1024 == 0 else f"{size_mib} MiB"
+
+
+def format_mb_s(bytes_per_second: float) -> str:
+    return f"{format_decimal(bytes_per_second / 1e6, 2)} MB/s"
+
+
+def disk_test_label(name: str, write: bool) -> str:
+    return tr("{test} Write", test=name) if write else tr("{test} Read", test=name)
+
+
+def parse_fio_json(output: str) -> dict:
+    """The first job of fio's JSON output. Some fio versions print warnings before it."""
+    start = output.find("{")
+    if start < 0:
+        raise ValueError(tr("fio returned no result"))
+    job = json.loads(output[start:])["jobs"][0]
+    if job.get("error"):
+        raise ValueError(tr("fio failed with error {code}", code=job["error"]))
+    return job
+
+
+def supports_direct_io(path: str) -> bool:
+    """Whether the file system takes O_DIRECT, i.e. fio can bypass the page cache.
+    Without it the test would partly measure RAM."""
+    flag = getattr(os, "O_DIRECT", 0)
+    if not flag:
+        return False
+    try:
+        descriptor = os.open(path, os.O_RDONLY | flag)
+    except OSError:
+        return False
+    os.close(descriptor)
+    return True
+
 
 def _writable_dir_on(mountpoint: str) -> str:
     """A directory the user may write to on the same filesystem as `mountpoint`.
@@ -66,13 +120,19 @@ class BenchmarkWorker(StoppableWorker):
     finished = Signal()
 
     def __init__(self, benchmarks: list[str], cpu_threads: int, cpu_seconds: int,
-                 cpu_max_prime: int, disk_directory: str | None, parent=None):
+                 cpu_max_prime: int, disk_directory: str | None, parent=None, *,
+                 disk_size_mib: int = DEFAULT_DISK_SIZE_MIB, disk_runs: int = DEFAULT_DISK_RUNS):
         super().__init__(parent)
         self._benchmarks = benchmarks
         self._cpu_threads = cpu_threads
         self._cpu_seconds = cpu_seconds
         self._cpu_max_prime = cpu_max_prime
         self._disk_directory = disk_directory
+        self._disk_size_mib = disk_size_mib
+        self._disk_runs = disk_runs
+        # Finished rows of the disk test, for the server that has nobody listening to
+        # resultReady: (area, result, details).
+        self.disk_rows: list[tuple[str, str, str]] = []
 
     def run(self) -> None:
         for benchmark in self._benchmarks:
@@ -129,24 +189,99 @@ class BenchmarkWorker(StoppableWorker):
         return tr("Score {score}", score=match.group(1)), tr("glmark2 offscreen, Refract scene")
 
     def _run_disk(self) -> tuple[str, str]:
+        """CrystalDiskMark's default test set with fio: every test runs `disk_runs` times
+        on one test file with direct I/O, and the best run counts. Speeds are in MB/s
+        (10^6 bytes) like in CrystalDiskMark, so the numbers can be compared directly."""
         if not self._disk_directory:
             raise ValueError(tr("No mounted disk target selected"))
         work_dir = _writable_dir_on(self._disk_directory)
-        with tempfile.TemporaryDirectory(
-            prefix="lintask-benchmark-", dir=work_dir,
-        ) as temp_dir:
-            output = self._run_command(
-                [
-                    "fio", "--name=read-test", "--directory=" + temp_dir,
-                    "--rw=read", "--bs=1M", "--size=256M", "--time_based", "--runtime=10",
-                    "--direct=0", "--group_reporting", "--output-format=json",
-                ],
-                timeout=45, check=True,
-            ).stdout
-        data = json.loads(output)
-        bandwidth = data["jobs"][0]["read"]["bw_bytes"]
-        return (f"{bandwidth / (1024 ** 2):.0f} MiB/s",
-            tr("fio read on {directory}, temporary 256 MiB file", directory=self._disk_directory))
+        size = format_size_mib(self._disk_size_mib)
+        # The test file plus a margin, so the test can never fill the disk up.
+        if shutil.disk_usage(work_dir).free < (self._disk_size_mib + 512) * 1024 ** 2:
+            raise ValueError(tr("Not enough free space on {directory} for the {size} test file",
+                                directory=self._disk_directory, size=size))
+        label = tr(_BENCHMARKS["disk"][0])
+        engine = self._fio_engine()
+        size_mb = self._disk_size_mib * 1.048576
+        speeds = {}
+        with tempfile.TemporaryDirectory(prefix="lintask-benchmark-", dir=work_dir) as temp_dir:
+            path = os.path.join(temp_dir, "test.dat")
+            open(path, "wb").close()
+            direct = supports_direct_io(path)
+            self.resultReady.emit(label, tr("Running"), tr("Writing the {size} test file", size=size))
+            # Real data instead of a sparse file: reading unwritten blocks never reaches the disk.
+            self._fio(path, "write", "1M", 8, engine, direct,
+                      timeout=60 + size_mb / _SLOWEST_DISK_MB_S)
+            self.resultReady.emit(label, tr("Running"), tr("Testing with a {size} file", size=size))
+            for write in (False, True):
+                for name, block_size, depth, random in DISK_TESTS:
+                    area = disk_test_label(name, write)
+                    rw = ("rand" if random else "") + ("write" if write else "read")
+                    try:
+                        best = self._best_run(area, path, rw, block_size, depth, engine, direct,
+                                              size_mb)
+                    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+                        self.resultReady.emit(area, tr("Failed"), str(error))
+                        raise
+                    speeds[(name, write)] = best["bw_bytes"]
+                    row = (area, format_mb_s(best["bw_bytes"]),
+                           tr("{iops} IOPS, {latency} µs average latency",
+                              iops=format_decimal(best["iops"], 0),
+                              latency=format_decimal(best["lat_ns"]["mean"] / 1000, 2)))
+                    self.disk_rows.append(row)
+                    self.resultReady.emit(*row)
+        sequential = DISK_TESTS[0][0]
+        io_mode = tr("direct I/O") if direct else tr("cached I/O, the file system has no direct I/O")
+        return (tr("{read} / {write} MB/s",
+                   read=format_decimal(speeds[(sequential, False)] / 1e6, 2),
+                   write=format_decimal(speeds[(sequential, True)] / 1e6, 2)),
+                tr("{test} read / write. fio ({engine}, {io_mode}), {size} test file on "
+                   "{directory}, best of {runs} × {seconds} s per test",
+                   test=sequential, engine=engine, io_mode=io_mode, size=size,
+                   directory=self._disk_directory, runs=self._disk_runs,
+                   seconds=DISK_SECONDS_PER_RUN))
+
+    def _best_run(self, area: str, path: str, rw: str, block_size: str, depth: int,
+                  engine: str, direct: bool, size_mb: float) -> dict:
+        # Without direct I/O the final fsync of a write test may take a while.
+        timeout = DISK_SECONDS_PER_RUN + 60 + (0 if direct else size_mb / _SLOWEST_DISK_MB_S)
+        best = None
+        for run in range(1, self._disk_runs + 1):
+            self.resultReady.emit(area, tr("Running"),
+                                  tr("Run {run} of {runs}", run=run, runs=self._disk_runs))
+            result = self._fio(path, rw, block_size, depth, engine, direct,
+                               seconds=DISK_SECONDS_PER_RUN, timeout=timeout)
+            if best is None or result["bw_bytes"] > best["bw_bytes"]:
+                best = result
+        return best
+
+    def _fio_engine(self) -> str:
+        """libaio, as KDiskMark uses it; psync only if fio has no asynchronous engine
+        (then every queue depth behaves like Q1)."""
+        engines = set(self._run_command(["fio", "--enghelp"], timeout=15).stdout.split())
+        return next((engine for engine in ("libaio", "io_uring") if engine in engines), "psync")
+
+    def _fio(self, path: str, rw: str, block_size: str, depth: int, engine: str,
+             direct: bool, *, timeout: float, seconds: int | None = None) -> dict:
+        """One fio job on `path`; returns the read or write part of its JSON result."""
+        writes = "write" in rw
+        command = [
+            "fio", "--name=lintask", f"--filename={path}", f"--size={self._disk_size_mib}M",
+            f"--rw={rw}", f"--bs={block_size}", f"--iodepth={depth}", "--numjobs=1",
+            f"--ioengine={engine}", f"--direct={int(direct)}", "--norandommap",
+            "--randrepeat=0", "--output-format=json",
+        ]
+        if seconds:
+            command += ["--time_based", f"--runtime={seconds}"]
+        if writes and not direct:
+            # Count until the data is on the disk, not just in the page cache.
+            command.append("--end_fsync=1")
+        completed = self._run_command(command, timeout=timeout)
+        if completed.returncode:
+            lines = (completed.stderr or "").strip().splitlines()
+            raise ValueError(lines[-1] if lines else
+                             tr("fio failed with exit code {code}", code=completed.returncode))
+        return parse_fio_json(completed.stdout)["write" if writes else "read"]
 
 
 class BenchmarksPage(QWidget):
@@ -181,15 +316,30 @@ class BenchmarksPage(QWidget):
         self.cpu_max_prime.setValue(1_000_000)
         self.cpu_max_prime.setSuffix(tr(" prime limit"))
         options.addWidget(self.cpu_max_prime)
+        options.addStretch(1)
+        disk_options = QHBoxLayout()
         self.disk_target = QComboBox()
         # Long mount paths would otherwise set the page's minimum width.
         self.disk_target.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.disk_target.setMinimumContentsLength(20)
         self._populate_disk_targets()
-        options.addWidget(self.disk_target, 1)
+        disk_options.addWidget(self.disk_target, 1)
+        self.disk_size = QComboBox()
+        for size_mib in DISK_SIZES_MIB:
+            self.disk_size.addItem(tr("{size} test file", size=format_size_mib(size_mib)), size_mib)
+        self.disk_size.setCurrentIndex(DISK_SIZES_MIB.index(DEFAULT_DISK_SIZE_MIB))
+        disk_options.addWidget(self.disk_size)
+        self.disk_runs = QSpinBox()
+        self.disk_runs.setRange(1, MAX_DISK_RUNS)
+        self.disk_runs.setValue(DEFAULT_DISK_RUNS)
+        self.disk_runs.setPrefix(tr("Disk runs: "))
+        self.disk_runs.setToolTip(tr(
+            "Like CrystalDiskMark, every disk test runs this often for {seconds} s; "
+            "the best run counts.", seconds=DISK_SECONDS_PER_RUN))
+        disk_options.addWidget(self.disk_runs)
         self.start_button = QPushButton(tr("Start selected"))
         self.start_button.clicked.connect(self.start_selected)
-        options.addWidget(self.start_button)
+        disk_options.addWidget(self.start_button)
 
         self.status = QLabel(tr("Ready"))
         self.status.setObjectName("detailInfo")
@@ -200,13 +350,14 @@ class BenchmarksPage(QWidget):
         self.results.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.results.verticalHeader().setVisible(False)
         self.results.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.results.setColumnWidth(0, 180)
+        self.results.setColumnWidth(0, 200)
         self.results.setColumnWidth(1, 200)
         install_table_menu(self.results, (self.start_button,))
 
         layout = QVBoxLayout(self)
         layout.addLayout(controls)
         layout.addLayout(options)
+        layout.addLayout(disk_options)
         layout.addWidget(self.status)
         layout.addWidget(self.results)
 
@@ -223,7 +374,8 @@ class BenchmarksPage(QWidget):
             self.worker = RemoteBenchmarkWorker(
                 host, port, token, selected, self.cpu_threads.value(),
                 self.cpu_seconds.value(), self.cpu_max_prime.value(),
-                None, self,
+                None, self, disk_size_mib=self.disk_size.currentData(),
+                disk_runs=self.disk_runs.value(),
             )
             self.worker.resultReady.connect(self._add_result)
             self.worker.finished.connect(self._on_finished)
@@ -232,6 +384,7 @@ class BenchmarksPage(QWidget):
         self.worker = BenchmarkWorker(
             selected, self.cpu_threads.value(), self.cpu_seconds.value(),
             self.cpu_max_prime.value(), self.disk_target.currentData(), self,
+            disk_size_mib=self.disk_size.currentData(), disk_runs=self.disk_runs.value(),
         )
         self.worker.resultReady.connect(self._add_result)
         self.worker.finished.connect(self._on_finished)
@@ -262,6 +415,9 @@ class BenchmarksPage(QWidget):
             for mountpoint in disk["mountpoints"]:
                 label = f"{disk['model']} ({disk['device']}) - {mountpoint}"
                 self.disk_target.addItem(label, mountpoint)
+        # The system disk, otherwise the first one: a disk test with no target only fails.
+        index = self.disk_target.findData("/")
+        self.disk_target.setCurrentIndex(index if index > 0 else min(1, self.disk_target.count() - 1))
 
     def shutdown(self) -> None:
         if self.worker is not None:

@@ -19,6 +19,8 @@ from app import remote_server
 from app.i18n import current_language
 from app.remote_server import (
     MAX_BENCHMARK_SECONDS,
+    MAX_DISK_RUNS,
+    MAX_DISK_SIZE_MIB,
     MAX_PRIME_LIMIT,
     MAX_REQUEST_BYTES,
     BenchmarkBusyError,
@@ -37,17 +39,25 @@ class FakeWorker:
     """Stands in for pages.benchmarks_page.BenchmarkWorker and records what it was given."""
     created: list = []
 
-    def __init__(self, kinds, cpu_threads, cpu_seconds, cpu_max_prime, disk_directory):
+    def __init__(self, kinds, cpu_threads, cpu_seconds, cpu_max_prime, disk_directory, *,
+                 disk_size_mib, disk_runs):
         self.cpu_threads = cpu_threads
         self.cpu_seconds = cpu_seconds
         self.cpu_max_prime = cpu_max_prime
         self.disk_directory = disk_directory
+        self.disk_size_mib = disk_size_mib
+        self.disk_runs = disk_runs
+        self.disk_rows = []
         type(self).created.append(self)
 
     def _run_cpu(self):
         return "1 score", "details"
 
-    _run_memory = _run_gpu = _run_disk = _run_cpu
+    _run_memory = _run_gpu = _run_cpu
+
+    def _run_disk(self):
+        self.disk_rows.append(("SEQ1M Q8T1 Read", "1000.00 MB/s", "1 IOPS"))
+        return "1000.00 / 900.00 MB/s", "details"
 
 
 class ServerTestCase(unittest.TestCase):
@@ -245,6 +255,21 @@ class TestBenchmarkClamping(unittest.TestCase):
         self.run_benchmark({"kind": "disk"})
         self.assertEqual(FakeWorker.created[-1].disk_directory, "/")
 
+    def test_disk_size_and_runs_are_clamped(self):
+        worker = self.worker_for(disk_size_mib=10**9, disk_runs=10**9)
+        self.assertEqual(worker.disk_size_mib, MAX_DISK_SIZE_MIB)
+        self.assertEqual(worker.disk_runs, MAX_DISK_RUNS)
+        worker = self.worker_for(disk_size_mib=-1, disk_runs=0)
+        self.assertEqual(worker.disk_size_mib, 16)
+        self.assertEqual(worker.disk_runs, 1)
+        worker = self.worker_for(disk_size_mib=512, disk_runs=3)
+        self.assertEqual((worker.disk_size_mib, worker.disk_runs), (512, 3))
+
+    def test_disk_result_carries_the_single_tests(self):
+        response = self.run_benchmark({"kind": "disk"})
+        self.assertEqual(response["rows"], [["SEQ1M Q8T1 Read", "1000.00 MB/s", "1 IOPS"]])
+        self.assertNotIn("rows", self.run_benchmark({"kind": "cpu"}))
+
     def test_other_kinds_ignore_a_foreign_disk_target(self):
         self.assertEqual(self.worker_for(disk_directory="/etc").disk_directory, "/")
 
@@ -319,7 +344,9 @@ class TestRealWorker(unittest.TestCase):
         from pages.benchmarks_page import BenchmarkWorker
 
         # The arguments make_benchmark_runner passes; raises TypeError if they stop fitting.
-        inspect.signature(BenchmarkWorker).bind(["cpu"], 1, 1, 100, None)
+        inspect.signature(BenchmarkWorker).bind(["cpu"], 1, 1, 100, None,
+                                                disk_size_mib=1024, disk_runs=5)
+        self.assertEqual(BenchmarkWorker(["disk"], 1, 1, 100, None).disk_rows, [])
         for kind in ("cpu", "memory", "gpu", "disk"):
             self.assertTrue(callable(getattr(BenchmarkWorker, f"_run_{kind}")))
 

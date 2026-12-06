@@ -124,13 +124,15 @@ class RemoteBenchmarkWorker(QThread):
 
     def __init__(self, host: str, port: int, token: str, benchmarks: list[str],
                  cpu_threads: int, cpu_seconds: int, cpu_max_prime: int,
-                 disk_directory: str | None, parent=None):
+                 disk_directory: str | None, parent=None, *,
+                 disk_size_mib: int = 1024, disk_runs: int = 5):
         super().__init__(parent)
         self.host, self.port, self.token = host, port, token
         self.benchmarks = benchmarks
         self.options = {
             "cpu_threads": cpu_threads, "cpu_seconds": cpu_seconds,
             "cpu_max_prime": cpu_max_prime, "disk_directory": disk_directory,
+            "disk_size_mib": disk_size_mib, "disk_runs": disk_runs,
             # The server words its result in this language.
             "language": current_language(),
         }
@@ -150,11 +152,18 @@ class RemoteBenchmarkWorker(QThread):
                     pass
         self.wait()
 
-    def _post(self, body: bytes) -> dict:
+    def _read_timeout(self, kind: str) -> float:
+        """How long the server may take. The disk test runs 8 tests per run and first
+        writes its test file, so it gets more than the other tests."""
+        if kind != "disk":
+            return 360
+        return 360 + 8 * 15 * self.options["disk_runs"] + self.options["disk_size_mib"] / 5
+
+    def _post(self, body: bytes, timeout: float = 360) -> dict:
         conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
         try:
             conn.connect()
-            conn.sock.settimeout(360)
+            conn.sock.settimeout(timeout)
             with self._conn_lock:
                 if self._stop_event.is_set():
                     return {}
@@ -182,9 +191,14 @@ class RemoteBenchmarkWorker(QThread):
                 if self._stop_event.is_set():
                     return
                 self.resultReady.emit(labels[kind], tr("Running"), tr("Server benchmark"))
-                result = self._post(json.dumps({"kind": kind, **self.options}).encode())
+                result = self._post(json.dumps({"kind": kind, **self.options}).encode(),
+                                    self._read_timeout(kind))
                 if self._stop_event.is_set():
                     return
+                # The single tests of the disk benchmark (older servers send none).
+                for row in result.get("rows") or []:
+                    if isinstance(row, list) and len(row) == 3:
+                        self.resultReady.emit(*(str(value) for value in row))
                 # Our own label, not the server's: it has to match the "Running" row.
                 self.resultReady.emit(labels[kind], result["result"], result["details"])
         except urllib.error.HTTPError as error:

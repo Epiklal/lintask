@@ -29,6 +29,8 @@ DEFAULT_PORT = 8765
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_BENCHMARK_SECONDS = 300
 MAX_PRIME_LIMIT = 10_000_000
+MAX_DISK_SIZE_MIB = 4096
+MAX_DISK_RUNS = 9
 _BENCHMARK_LABELS = {"cpu": N_("CPU"), "memory": N_("Memory"), "gpu": N_("GPU"), "disk": N_("Disk")}
 # Clients from before the language switch send no language and expect German.
 _LEGACY_CLIENT_LANGUAGE = "de"
@@ -84,8 +86,10 @@ def make_benchmark_runner(list_disks, worker_class):
         cpu_seconds = min(max(int(request.get("cpu_seconds", 30)), 1), MAX_BENCHMARK_SECONDS)
         cpu_max_prime = min(max(int(request.get("cpu_max_prime", 1_000_000)), 100),
                             MAX_PRIME_LIMIT)
-        # The disk test writes a 256 MiB file: only into a mount point of a
-        # physical disk, never into an arbitrary client-chosen directory.
+        disk_size_mib = min(max(int(request.get("disk_size_mib", 1024)), 16), MAX_DISK_SIZE_MIB)
+        disk_runs = min(max(int(request.get("disk_runs", 5)), 1), MAX_DISK_RUNS)
+        # The disk test writes a test file of up to MAX_DISK_SIZE_MIB: only into a mount
+        # point of a physical disk, never into an arbitrary client-chosen directory.
         allowed_dirs = [mount for disk in list_disks()
                         for mount in disk.get("mountpoints") or []]
         disk_directory = request.get("disk_directory")
@@ -97,11 +101,17 @@ def make_benchmark_runner(list_disks, worker_class):
             raise BenchmarkBusyError(tr("A benchmark is already running on the server"))
         try:
             worker = worker_class(
-                [kind], cpu_threads, cpu_seconds, cpu_max_prime, disk_directory)
+                [kind], cpu_threads, cpu_seconds, cpu_max_prime, disk_directory,
+                disk_size_mib=disk_size_mib, disk_runs=disk_runs)
             result, details = getattr(worker, f"_run_{kind}")()
         finally:
             benchmark_lock.release()
-        return {"label": tr(_BENCHMARK_LABELS[kind]), "result": result, "details": details}
+        response = {"label": tr(_BENCHMARK_LABELS[kind]), "result": result, "details": details}
+        # The single tests of the disk benchmark; older clients only show the summary.
+        rows = getattr(worker, "disk_rows", None)
+        if kind == "disk" and rows:
+            response["rows"] = [list(row) for row in rows]
+        return response
 
     return run_benchmark
 

@@ -1241,15 +1241,37 @@ loops:
 | CPU | `sysbench` | Events per second |
 | Memory | `sysbench` | Memory throughput in MiB/s |
 | GPU | `glmark2` | Offscreen `refract` scene score |
-| Disk | `fio` | Sequential read throughput in MiB/s |
+| Disk | `fio` | CrystalDiskMark-style read and write tests in MB/s, with IOPS and latency |
 
 Options: number of CPU threads (1 up to your number of logical processors), CPU test
-duration (5-300 seconds), prime limit, and the target filesystem for the disk test.
-The disk test uses a temporary 256 MiB file in the selected mounted filesystem and
-removes it afterwards. If you may not write to the mount point itself (e.g. `/`),
-the file goes into a writable folder on the same disk, such as `~/.cache` or
-`/var/tmp`. It does not overwrite existing files or benchmark a raw block
-device.
+duration (5-300 seconds), prime limit, and for the disk test the target filesystem
+(the system disk `/` is preselected), the test file size (256 MiB to 4 GiB, default
+1 GiB) and the number of runs (1-9, default 5).
+
+The disk test runs CrystalDiskMark's default profile with `fio`, so its numbers can
+be compared with CrystalDiskMark results from Windows:
+
+| Test | Block size | Queue depth | Threads |
+| --- | --- | --- | --- |
+| SEQ1M Q8T1 | 1 MiB, sequential | 8 | 1 |
+| SEQ1M Q1T1 | 1 MiB, sequential | 1 | 1 |
+| RND4K Q32T1 | 4 KiB, random | 32 | 1 |
+| RND4K Q1T1 | 4 KiB, random | 1 | 1 |
+
+It first writes the test file with real data, then runs all four read tests and
+all four write tests. Every test runs as often as set, 5 seconds each, and the best
+run counts, as in CrystalDiskMark. Speeds are in MB/s (1 MB = 1,000,000 bytes), the
+unit CrystalDiskMark uses. `fio` uses the `libaio` engine and direct I/O, which
+bypasses the page cache; on a filesystem without direct I/O the test falls back to
+cached I/O, waits for each write test to reach the disk, and says so in the result.
+The first row sums up SEQ1M Q8T1 read / write and the test settings.
+
+The test file lives in a temporary folder in the selected mounted filesystem and is
+removed afterwards, also when the test is stopped. If you may not write to the mount
+point itself (e.g. `/`), the file goes into a writable folder on the same disk, such
+as `~/.cache` or `/var/tmp`. The test refuses to start when the disk has less free
+space than the test file plus 512 MiB. It does not overwrite existing files or
+benchmark a raw block device. A full run with the defaults takes about 3.5 minutes.
 
 Benchmark results vary with power profiles, cooling, background load, drivers, and
 the selected filesystem. Compare runs made under similar conditions.
