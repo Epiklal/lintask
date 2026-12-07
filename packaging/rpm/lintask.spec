@@ -5,7 +5,7 @@
 #     sudo zypper install ./dist/lintask-*.noarch.rpm   (openSUSE)
 # PySide6 and psutil come as system packages, so no venv is needed.
 
-%{!?pkg_version: %global pkg_version 1.3.0}
+%{!?pkg_version: %global pkg_version 1.3.1}
 
 Name:           lintask
 Version:        %{pkg_version}
@@ -126,6 +126,13 @@ fi
 %config(noreplace) %attr(600,root,root) %{_sysconfdir}/default/%{name}-server
 
 %changelog
+* Mon Dec 07 2026 Epiklal <https://github.com/Epiklal> - 1.3.1-1
+- Graph frames stay whole at a scale like 125 percent (e.g. a 1440p screen next to a
+  Full HD one); before, the small graphs in the sidebar lost parts of them.
+- The performance page fits small windows without scroll bars; the sidebar
+  never scrolls with the page.
+- The live graphs keep running while Lintask sits in the panel instead of
+  starting empty when the window comes back.
 * Sun Dec 06 2026 Epiklal <https://github.com/Epiklal> - 1.3.0-1
 - Disk benchmark measures like CrystalDiskMark: SEQ1M Q8T1, SEQ1M Q1T1,
   RND4K Q32T1 and RND4K Q1T1, read and write, in MB/s with IOPS and latency.
