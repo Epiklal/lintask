@@ -7,9 +7,10 @@ import re
 from collections import deque
 
 import psutil
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -17,8 +18,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
-    QStackedLayout,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -44,6 +43,7 @@ from app.live_history import LiveHistory
 from app.memory_info import memory_summary_rows, overview_from_remote
 from app.remote_client import RemoteSnapshotWorker
 from app.themes import WIN10_CHART_COLORS
+from widgets.fit_widgets import CurrentPageStack, ElidedLabel, WrappingLabel
 from widgets.live_chart import LiveChart
 from widgets.resource_tile import ResourceTile
 
@@ -72,10 +72,18 @@ _SOCKET_CCD_ROW_KEY = N_("Socket {socket} · CCD {number}")
 _NET_SCALE_FLOOR_KBIT = 100.0
 _GPU_MAX_GRAPHS = 10
 _GPU_GRAPH_COLUMNS = 2
+_GPU_CHART_MIN_HEIGHT = 32
 _GPU_DEFAULT_METRIC_ORDER = [
     "3D", "Copy", "Video Decode", "Video Encode", "Compute", "JPEG",
     "Memory Controller", N_("PCIe receive"), N_("PCIe send"), N_("Utilization"),
 ]
+
+# Below the graph the large values and the key/value list sit side by side; in a narrow
+# window the list moves under the values. The margin keeps it from flipping back and
+# forth while the values change their width.
+_STATS_SIDE_SPACING = 28
+_STATS_STACKED_SPACING = 10
+_STATS_FLIP_MARGIN = 16
 
 # Older servers send these German engine names.
 _LEGACY_GPU_ENGINES = {
@@ -267,7 +275,8 @@ class GpuGraphSlot(QWidget):
         self.fixed = fixed
         self.on_context_menu = None  # callback(slot, global_pos), set by owner
 
-        self.title_label = QLabel()
+        # "Dedicated GPU memory usage" ends in "…" in a narrow window.
+        self.title_label = ElidedLabel()
         self.title_label.setObjectName("tileTitle")
         if not fixed:
             # Like Windows 10: click the engine name to choose what the graph shows.
@@ -282,7 +291,8 @@ class GpuGraphSlot(QWidget):
         title_row.addWidget(self.value_label)
 
         self.chart = LiveChart(max_points=60, line_color=color)
-        self.chart.setMinimumHeight(70 if fixed else 60)
+        # Small enough that the page fits a small window; the graphs grow with it.
+        self.chart.setMinimumHeight(_GPU_CHART_MIN_HEIGHT)
         self.set_metric(metric)
 
         layout = QVBoxLayout(self)
@@ -318,9 +328,10 @@ class StatsPanel(QWidget):
         self._big_values: list[QLabel] = []
         self._kv_values: list[QLabel] = []
         self._notes: list[QLabel] = []
-        self._layout = QHBoxLayout(self)
+        self._stacked = False
+        self._layout = QBoxLayout(QBoxLayout.LeftToRight, self)
         self._layout.setContentsMargins(0, 6, 0, 0)
-        self._layout.setSpacing(28)
+        self._layout.setSpacing(_STATS_SIDE_SPACING)
         self._big_grid = QGridLayout()
         self._big_grid.setHorizontalSpacing(24)
         self._big_grid.setVerticalSpacing(6)
@@ -370,6 +381,32 @@ class StatsPanel(QWidget):
             next(big_iter if big else kv_iter).setText(value)
         for label, note in zip(self._notes, notes):
             label.setText(note)
+        self._fit(self.width())
+
+    def minimumSizeHint(self):  # noqa: N802 (Qt override)
+        """As narrow as the list under the values, so a small window doesn't scroll."""
+        hint = super().minimumSizeHint()
+        narrow = max(self._big_grid.minimumSize().width(), self._kv_grid.minimumSize().width())
+        return QSize(narrow, hint.height())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().resizeEvent(event)
+        self._fit(event.size().width())
+
+    def _fit(self, width: int) -> None:
+        big, kv = self._big_grid.sizeHint().width(), self._kv_grid.sizeHint().width()
+        side_by_side = big + _STATS_SIDE_SPACING + kv
+        if self._stacked:
+            stacked = width < side_by_side + _STATS_FLIP_MARGIN
+        else:
+            stacked = width < side_by_side
+        stacked = stacked and bool(self._big_values) and bool(self._kv_values or self._notes)
+        if stacked == self._stacked:
+            return
+        self._stacked = stacked
+        self._layout.setDirection(QBoxLayout.TopToBottom if stacked else QBoxLayout.LeftToRight)
+        self._layout.setSpacing(_STATS_STACKED_SPACING if stacked else _STATS_SIDE_SPACING)
+        self.updateGeometry()
 
     def _rebuild(self, pairs: list[tuple[str, str]], is_big: list[bool], note_count: int) -> None:
         for grid in (self._big_grid, self._kv_grid):
@@ -395,19 +432,17 @@ class StatsPanel(QWidget):
             else:
                 key_label = QLabel(f"{key}:")
                 key_label.setObjectName("statKey")
-                value_label = QLabel()
+                # On one line while there is room ("No PCIe link limit detected"),
+                # wrapped in a narrow window.
+                value_label = WrappingLabel()
                 value_label.setObjectName("statKeyValue")
-                value_label.setWordWrap(True)
-                # Wide enough that values like "No PCIe link limit detected" fit on one line.
-                value_label.setMinimumWidth(240)
                 self._kv_grid.addWidget(key_label, kv_row, 0, Qt.AlignTop)
                 self._kv_grid.addWidget(value_label, kv_row, 1, Qt.AlignTop)
                 self._kv_values.append(value_label)
                 kv_row += 1
         for _ in range(note_count):
-            note = QLabel()
+            note = WrappingLabel()
             note.setObjectName("statKeyValue")
-            note.setWordWrap(True)
             self._kv_grid.addWidget(note, kv_row, 0, 1, 2)
             self._notes.append(note)
             kv_row += 1
@@ -417,6 +452,9 @@ class StatsPanel(QWidget):
         # Pack rows to the top instead of spreading them over the panel height.
         self._kv_grid.setRowStretch(kv_row, 1)
         self._big_grid.setRowStretch(self._big_grid.rowCount(), 1)
+        # Packed to the left as well, when the list under the values gets the full width.
+        self._big_grid.setColumnStretch(3, 1)
+        self._kv_grid.setColumnStretch(1, 1)
 
 
 class PerformancePage(QWidget):
@@ -503,9 +541,10 @@ class PerformancePage(QWidget):
         nav_layout.addWidget(self._nav_scroll)
         nav_container.setFixedWidth(215)
 
-        self.detail_title = QLabel("CPU")
+        # Long names end in "…" in a narrow window instead of widening the page.
+        self.detail_title = ElidedLabel("CPU", keep_chars=14)
         self.detail_title.setObjectName("detailTitle")
-        self.detail_subtitle = QLabel("")
+        self.detail_subtitle = ElidedLabel("")
         self.detail_subtitle.setObjectName("detailSubtitle")
         self.core_toggle_btn = QPushButton(tr("Per core"))
         self.core_toggle_btn.setCheckable(True)
@@ -553,7 +592,7 @@ class PerformancePage(QWidget):
         self._ccds_grid.setContentsMargins(0, 0, 0, 0)
         self._ccds_grid.setSpacing(4)
 
-        self.chart_stack = QStackedLayout()
+        self.chart_stack = CurrentPageStack()
         self.chart_stack.addWidget(self.detail_chart)
         self.chart_stack.addWidget(self.cores_widget)
         for widget in (self.detail_chart, self.cores_widget, self.ccds_widget):
@@ -592,8 +631,6 @@ class PerformancePage(QWidget):
 
         self.chart_stack.addWidget(self.gpu_graphs_widget)
         self.chart_stack.addWidget(self.ccds_widget)
-        chart_area = QWidget()
-        chart_area.setLayout(self.chart_stack)
 
         self.detail_info = StatsPanel()
 
@@ -607,9 +644,9 @@ class PerformancePage(QWidget):
         chart_page_layout.setContentsMargins(0, 0, 0, 0)
         chart_page_layout.setSpacing(2)
         chart_page_layout.addLayout(axis_top)
-        chart_page_layout.addWidget(chart_area, stretch=1)
+        chart_page_layout.addWidget(self.chart_stack, stretch=1)
         chart_page_layout.addLayout(axis_bottom)
-        self.detail_stack = QStackedWidget()
+        self.detail_stack = CurrentPageStack()
         self.detail_stack.addWidget(chart_page)
         if memory_view is not None:
             self.detail_stack.addWidget(memory_view)
@@ -617,6 +654,15 @@ class PerformancePage(QWidget):
         detail_layout.addWidget(self.detail_info)
         detail_container = QFrame()
         detail_container.setLayout(detail_layout)
+        # Only the details scroll, and only in a very small window. When the whole page
+        # scrolled, a sideways swipe moved the sidebar too and cut the left edge off the
+        # frames of its graphs.
+        self._detail_scroll = QScrollArea()
+        self._detail_scroll.setWidgetResizable(True)
+        self._detail_scroll.setFrameShape(QFrame.NoFrame)
+        self._detail_scroll.setWidget(detail_container)
+        detail_container.setAutoFillBackground(False)
+        self._detail_scroll.viewport().setAutoFillBackground(False)
 
         for key, tile in self.tiles.items():
             self._connect_tile(key, tile)
@@ -625,7 +671,7 @@ class PerformancePage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
         root.addWidget(nav_container)
-        root.addWidget(detail_container, stretch=1)
+        root.addWidget(self._detail_scroll, stretch=1)
 
         self._selected = "cpu"
         self._colors = {

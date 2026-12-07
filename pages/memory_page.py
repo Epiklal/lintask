@@ -39,7 +39,7 @@ from widgets.row_hover import enable_row_hover
 from widgets.table_menu import install_table_menu
 
 _CHART_POINTS = 60
-_CHART_MIN_HEIGHT = 160
+_CHART_MIN_HEIGHT = 80
 _CHART_INTERVAL_MS = 1000
 
 
