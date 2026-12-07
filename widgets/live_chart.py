@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from collections import deque
 
-from PySide6.QtCore import Property, QRectF, Qt
+from PySide6.QtCore import Property, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
@@ -16,6 +16,11 @@ def _blend(color: QColor, background: QColor, amount: float) -> QColor:
         round(color.green() * amount + background.green() * (1 - amount)),
         round(color.blue() * amount + background.blue() * (1 - amount)),
     )
+
+
+def _round_half_up(value: float) -> int:
+    """qRound for screen coordinates; Python's round() would make 12.5 into 12."""
+    return math.floor(value + 0.5)
 
 
 class LiveChart(QWidget):
@@ -210,7 +215,33 @@ class LiveChart(QWidget):
                              Qt.AlignLeft | Qt.AlignTop, self._overlay_text)
 
         if self._win10:
-            painter.setRenderHint(QPainter.Antialiasing, False)
-            painter.setPen(QPen(self._line_color, 1))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawRect(QRectF(rect).adjusted(0, 0, -1, -1))
+            self._draw_frame(painter)
+
+    def _draw_frame(self, painter: QPainter) -> None:
+        """The frame on the outermost screen pixels of the chart, one pixel wide.
+
+        A 1 px pen on the chart's logical edge falls between the screen's pixels at a
+        scale such as 75 % or 125 % and is dropped on some sides, depending on where the
+        chart sits; the small graphs in the sidebar then lost their frames."""
+        painter.save()
+        painter.resetTransform()
+        to_screen = painter.deviceTransform()
+        inverse, invertible = to_screen.inverted()
+        if not invertible:
+            painter.restore()
+            return
+        area = to_screen.mapRect(QRectF(self.rect()))
+        # The screen pixels Qt lets the chart paint: each edge rounded half up on its
+        # own, the way Qt scales the widget's area.
+        left, top = _round_half_up(area.left()), _round_half_up(area.top())
+        right, bottom = _round_half_up(area.right()) - 1, _round_half_up(area.bottom()) - 1
+        width, height = right - left + 1, bottom - top + 1
+        if width < 1 or height < 1:
+            painter.restore()
+            return
+        painter.setWorldTransform(inverse)
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        for edge in (QRect(left, top, width, 1), QRect(left, bottom, width, 1),
+                     QRect(left, top, 1, height), QRect(right, top, 1, height)):
+            painter.fillRect(edge, self._line_color)
+        painter.restore()
