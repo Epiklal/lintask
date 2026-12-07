@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from app.history import HistoryService
 from app.i18n import set_language, tr
+from app.live_history import LiveHistory
 from app.remote_server import new_access_code
 from app.settings import Settings
 from app.share_server import ShareServer
@@ -842,6 +843,10 @@ class MainWindow(QMainWindow):
         # Outside _build_ui: recording goes on while a language change rebuilds the pages
         # and while Lintask sits in the panel without any page.
         self.history = HistoryService(recording=self.settings.history_enabled)
+        # The live graphs' last minute: kept, and in the panel sampled, while no page exists.
+        self.live_history = LiveHistory()
+        self._live_timer = QTimer(self)
+        self._live_timer.timeout.connect(self._sample_live_history)
         # Also outside _build_ui: sharing goes on in the panel and across a language change.
         self.share_server = ShareServer(self)
         self.share_server.stateChanged.connect(self._show_share_state)
@@ -859,6 +864,7 @@ class MainWindow(QMainWindow):
         if self.started_in_tray:
             self._restore_size()
             self._tray_icon().start()
+            self._start_panel_sampling()
             return
         self._build_ui()
         self._ui_built = True
@@ -877,10 +883,10 @@ class MainWindow(QMainWindow):
 
         self.processes_page = ProcessesPage(self.settings)
         # Shown inside the performance page, when its memory tile is selected.
-        self.memory_page = MemoryPage(self.settings)
+        self.memory_page = MemoryPage(self.settings, live_history=self.live_history)
         self.performance_page = PerformancePage(
             self.settings.smart_sudo_enabled, memory_view=self.memory_page,
-            settings=self.settings,
+            settings=self.settings, live_history=self.live_history,
         )
         self.history_page = HistoryPage(self.settings, self.history)
         self.sensors_page = SensorsPage()
@@ -1074,9 +1080,24 @@ class MainWindow(QMainWindow):
         for name in _UI_ATTRIBUTES:
             setattr(self, name, None)
         gc.collect()
+        self._start_panel_sampling()
+
+    def _start_panel_sampling(self) -> None:
+        """Keeps the cheap live graphs going without the pages, so that they don't start
+        empty when the window comes back."""
+        if self.settings.remote_enabled:
+            # The graphs show the server; this PC's values must not run into them.
+            self.live_history.reset()
+            return
+        self.live_history.reset_unsampled()
+        self._live_timer.start(self.settings.performance_interval_ms)
+
+    def _sample_live_history(self) -> None:
+        self.live_history.sample(self._live_timer.interval() / 1000)
 
     def show_from_tray(self) -> None:
         if not self._ui_built:
+            self._live_timer.stop()
             self._build_ui()
             self._ui_built = True
             self.tabs.setCurrentWidget(self._frame_for(self._page_before_tray))
@@ -1315,6 +1336,7 @@ class MainWindow(QMainWindow):
         if self._shut_down:
             return
         self._shut_down = True
+        self._live_timer.stop()
         if self._ui_built:
             self.settings.window_geometry = self.saveGeometry()
             self._shut_down_pages()

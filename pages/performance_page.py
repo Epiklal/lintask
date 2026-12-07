@@ -40,6 +40,7 @@ from app.system_info import (
     system_snapshot,
 )
 from app.i18n import N_, format_decimal, tr
+from app.live_history import LiveHistory
 from app.memory_info import memory_summary_rows, overview_from_remote
 from app.remote_client import RemoteSnapshotWorker
 from app.themes import WIN10_CHART_COLORS
@@ -421,9 +422,12 @@ class StatsPanel(QWidget):
 class PerformancePage(QWidget):
     remoteSnapshotReady = Signal(object)
     def __init__(self, smart_sudo_enabled: bool = False, memory_view: QWidget | None = None,
-                 settings=None, parent=None):
+                 settings=None, live_history: LiveHistory | None = None, parent=None):
         super().__init__(parent)
 
+        # The graphs' buffers outlive this page: freed in the panel, rebuilt on a language
+        # change, it carries on where the last one stopped.
+        self._live = live_history or LiveHistory()
         self._memory_view = memory_view
         self._settings = settings
         self._dark = False
@@ -446,6 +450,7 @@ class PerformancePage(QWidget):
             "device": "root", "model": tr("Disk"), "kind": "", "interface": "",
             "used_bytes": 0, "total_bytes": 0, "temp_c": None, "mountpoints": ["/"],
         }]
+        self._live.disk_devices = [disk["device"] for disk in self._disks]
         self._smart_disk_stats: dict[str, dict] = {}
         self._smart_sudo_enabled = True
         self._smart_worker = DiskSmartWorker(
@@ -529,7 +534,7 @@ class PerformancePage(QWidget):
 
         self.detail_chart = LiveChart(max_points=60, line_color="#00b7c3")
         self._core_count = psutil.cpu_count(logical=True) or 1
-        self._core_histories = [deque([0.0] * 60, maxlen=60) for _ in range(self._core_count)]
+        self._core_histories = [self._live.series(f"core:{i}") for i in range(self._core_count)]
         self._core_charts: list[LiveChart] = []
         self._ccd_separators: list[QFrame] = []
         self.cores_widget = QWidget()
@@ -636,13 +641,15 @@ class PerformancePage(QWidget):
             self._labels[key] = tr("Disk {index} ({device})", index=i, device=d["device"])
 
         self._history: dict[str, deque[float]] = {
-            key: deque([0.0] * 60, maxlen=60) for key in self._tile_order
+            key: self._live.series(key) for key in self._tile_order
         }
+        # The small graph on the left draws the same buffer as the large one.
+        for key in self._tile_order:
+            self.tiles[key].chart.set_data(self._history[key])
         # Network: receive (solid) in _history["network"], send (dashed) here; KBit/s.
-        self._net_send_history: deque[float] = deque([0.0] * 60, maxlen=60)
+        self._net_send_history: deque[float] = self._live.series("network:send")
         net_tile_chart = self.tiles["network"].chart
         net_tile_chart.set_auto_scale(True, _NET_SCALE_FLOOR_KBIT)
-        net_tile_chart.set_data(self._history["network"])
         net_tile_chart.set_secondary_data(self._net_send_history)
         self._last_text: dict[str, str] = {key: "" for key in self._tile_order}
         self._subtitles: dict[str, str] = {key: "" for key in self._tile_order}
@@ -650,8 +657,6 @@ class PerformancePage(QWidget):
         self.tiles["cpu"].setProperty("selected", True)
 
         self._cpu_graph = "overall"  # "overall", "cores" or "ccds"
-        self._prev_net = None
-        self._prev_disk_io: dict[str, dict] = {}
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(500)
@@ -709,6 +714,10 @@ class PerformancePage(QWidget):
                 item.widget().hide()
                 item.widget().deleteLater()
         self._ccd_groups = groups
+        if groups != self._live.ccd_groups:
+            # Other CCDs (another server): their old graphs would show the wrong threads.
+            self._live.reset("ccd:")
+            self._live.ccd_groups = [list(cpus) for cpus in groups]
         self._ccd_histories = []
         self._ccd_charts = []
         if len(groups) < 2:
@@ -716,7 +725,7 @@ class PerformancePage(QWidget):
             return
         columns = _ccd_grid_columns(len(groups))
         for i in range(len(groups)):
-            history = deque([0.0] * 60, maxlen=60)
+            history = self._live.series(f"ccd:{i}")
             chart = LiveChart(max_points=60, line_color=self._color_for("cpu"))
             chart.set_theme(self._dark, self._chart_bg)
             chart.set_data(history)
@@ -738,12 +747,8 @@ class PerformancePage(QWidget):
                 # Hidden right away: deleteLater() leaves it painted until the event loop runs.
                 item.widget().hide()
                 item.widget().deleteLater()
-        old_histories = self._core_histories
         self._core_count = count
-        self._core_histories = [
-            old_histories[i] if i < len(old_histories) else deque([0.0] * 60, maxlen=60)
-            for i in range(count)
-        ]
+        self._core_histories = [self._live.series(f"core:{i}") for i in range(count)]
         # _core_charts stays indexed by CPU number; only the grid position follows the CCDs.
         self._core_charts = []
         ccd_of = _ccd_of_cpus(self._ccd_groups)
@@ -816,11 +821,13 @@ class PerformancePage(QWidget):
         menu.exec(global_pos)
 
     def _add_gpu_histories(self) -> None:
+        index = len(self._gpu_histories)
         self._gpu_histories.append({
-            metric: deque([0.0] * 60, maxlen=60) for metric in self._gpu_metric_order
+            metric: self._live.series(f"gpu:{index}:{metric}")
+            for metric in self._gpu_metric_order
         })
-        self._gpu_vram_histories.append(deque([0.0] * 60, maxlen=60))
-        self._gpu_shared_histories.append(deque([0.0] * 60, maxlen=60))
+        self._gpu_vram_histories.append(self._live.series(f"gpu:{index}:vram"))
+        self._gpu_shared_histories.append(self._live.series(f"gpu:{index}:shared"))
 
     @property
     def _gpu_history(self) -> dict[str, deque[float]]:
@@ -844,7 +851,8 @@ class PerformancePage(QWidget):
             self._nav_side.insertWidget(self._nav_side.count() - 1, tile)
             self._tile_order.append(key)
             self._labels[key] = f"GPU {index}"
-            self._history[key] = deque([0.0] * 60, maxlen=60)
+            self._history[key] = self._live.series(key)
+            tile.chart.set_data(self._history[key])
             self._last_text[key] = ""
             self._subtitles[key] = ""
             self._add_gpu_histories()
@@ -901,9 +909,9 @@ class PerformancePage(QWidget):
                                          _GPU_GRAPH_COLUMNS)
 
     def _ensure_gpu_metric_history(self, metric: str) -> None:
-        for history in self._gpu_histories:
+        for index, history in enumerate(self._gpu_histories):
             if metric not in history:
-                history[metric] = deque([0.0] * 60, maxlen=60)
+                history[metric] = self._live.series(f"gpu:{index}:{metric}")
         if metric not in self._gpu_metric_order:
             self._gpu_metric_order.append(metric)
 
@@ -1070,9 +1078,6 @@ class PerformancePage(QWidget):
         remote_system = (self._remote_snapshot or {}).get("system")
         snap = remote_system if remote_system is not None else system_snapshot()
 
-        self.tiles["cpu"].update_value(snap["cpu_percent"])
-        self.tiles["memory"].update_value(snap["mem_percent"])
-
         for i, pct in enumerate(snap["cpu_per_core"][: self._core_count]):
             self._core_histories[i].append(max(0.0, min(pct, 100.0)))
         ccd_groups = snap.get("ccd_cpus") or []
@@ -1091,10 +1096,9 @@ class PerformancePage(QWidget):
         elapsed = self.timer.interval() / 1000
 
         sent_rate = recv_rate = None
-        if self._prev_net is not None:
-            # KBit/s (1000-based), as Task Manager shows network throughput.
-            sent_rate = max(0.0, (snap["net_sent"] - self._prev_net[0]) * 8 / 1000 / elapsed)
-            recv_rate = max(0.0, (snap["net_recv"] - self._prev_net[1]) * 8 / 1000 / elapsed)
+        rates = self._live.network_rates(snap["net_sent"], snap["net_recv"], elapsed)
+        if rates is not None:
+            sent_rate, recv_rate = rates
             self._history["network"].append(recv_rate)
             self._net_send_history.append(sent_rate)
             net_tile = self.tiles["network"]
@@ -1106,7 +1110,6 @@ class PerformancePage(QWidget):
             )
             net_tile.chart.advance_grid()
             net_tile.chart.update()
-        self._prev_net = (snap["net_sent"], snap["net_recv"])
 
         net_info = get_primary_network_info()
 
@@ -1114,7 +1117,6 @@ class PerformancePage(QWidget):
         for index, key in enumerate(self._gpu_keys()):
             gpu = self._latest_gpus[index] if index < len(self._latest_gpus) else None
             gpu_percent = (gpu or {}).get("percent") or 0.0
-            self.tiles[key].update_value(gpu_percent)
             self._record_gpu(index, gpu, gpu_percent)
             gpu_values[key] = (gpu_percent, self._format_gpu_text(gpu, gpu_percent))
             self._subtitles[key] = (gpu or {}).get("name", "")
@@ -1213,6 +1215,7 @@ class PerformancePage(QWidget):
         for key, (value, text) in values.items():
             if value is not None:
                 self._history[key].append(max(0.0, min(value, 100.0)))
+                self.tiles[key].refresh(f"{value:.0f}%")
             if text:
                 self._last_text[key] = text
 
@@ -1225,23 +1228,13 @@ class PerformancePage(QWidget):
 
     def _disk_stat(self, key: str, disk: dict, elapsed: float) -> tuple[float, str]:
         io_now = disk_io_counters_per_device().get(disk["device"])
-        prev = self._prev_disk_io.get(disk["device"])
-        active_percent = 0.0
-        read_rate = write_rate = 0.0
-        if io_now:
-            if prev and prev.get("busy_time_ms") is not None and io_now.get("busy_time_ms") is not None:
-                delta_busy = io_now["busy_time_ms"] - prev["busy_time_ms"]
-                active_percent = max(0.0, min(100.0, delta_busy / (elapsed * 1000) * 100))
-            if prev:
-                read_rate = (io_now["read_bytes"] - prev["read_bytes"]) / (1024 * 1024) / elapsed
-                write_rate = (io_now["write_bytes"] - prev["write_bytes"]) / (1024 * 1024) / elapsed
-            self._prev_disk_io[disk["device"]] = io_now
+        active_percent, read_rate, write_rate = self._live.disk_rates(
+            disk["device"], io_now, elapsed)
 
         used_bytes, total_bytes = disk_usage_for_mounts(disk["mountpoints"])
         used_gb = used_bytes / (1024**3)
         total_gb = (total_bytes or disk["total_bytes"]) / (1024**3)
 
-        self.tiles[key].update_value(active_percent)
         info = disk.get("interface", "")
         kind = disk.get("kind", "")
         subtitle = ", ".join(p for p in (info, kind) if p)

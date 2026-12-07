@@ -54,9 +54,12 @@ class ResourceTile(QWidget):
             self.detail_label.setToolTip(text)
             self.detail_label.setVisible(bool(text))
 
-    def update_value(self, value: float, text: str | None = None) -> None:
-        self.chart.add_value(value)
-        self.value_label.setText(text if text is not None else f"{value:.0f}%")
+    def refresh(self, text: str) -> None:
+        """Shows the newest value; the page has already appended it to the chart's buffer,
+        which it shares with the large graph on the right."""
+        self.value_label.setText(text)
+        self.chart.advance_grid()
+        self.chart.update()
 
     def set_theme(self, dark: bool, chart_background: str | None = None) -> None:
         self.chart.set_theme(dark, chart_background)

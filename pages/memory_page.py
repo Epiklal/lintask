@@ -1,8 +1,6 @@
 """Memory view of the Performance tab - RAM and swap over time, the rating and everything known about the memory."""
 from __future__ import annotations
 
-from collections import deque
-
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
@@ -20,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.i18n import tr
+from app.live_history import LiveHistory
 from app.memory_info import (
     DropCachesResult,
     DropCachesWorker,
@@ -44,14 +43,12 @@ _CHART_MIN_HEIGHT = 160
 _CHART_INTERVAL_MS = 1000
 
 
-def _empty_history() -> deque:
-    return deque([0.0] * _CHART_POINTS, maxlen=_CHART_POINTS)
-
-
 class MemoryPage(QWidget):
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings, live_history: LiveHistory | None = None, parent=None):
         super().__init__(parent)
         self.settings = settings
+        # Outlives this page, so the graph keeps its past while Lintask sits in the panel.
+        self._live = live_history or LiveHistory(_CHART_POINTS)
 
         self._chart_colors = dict(WIN10_CHART_COLORS)
         self.memory_chart_label = QLabel(tr("RAM (solid line)"))
@@ -113,8 +110,8 @@ class MemoryPage(QWidget):
         self._hardware = None
         self._ram_sensors: list[dict] = []
         self._data_labels: list[tuple[str, str | None]] = []
-        self._memory_history = _empty_history()
-        self._swap_history = _empty_history()
+        self._memory_history = self._live.series("memory:ram")
+        self._swap_history = self._live.series("memory:swap")
         self.memory_chart.set_data(self._memory_history)
         self.memory_chart.set_secondary_data(self._swap_history)
         self._action_worker = None
@@ -181,20 +178,13 @@ class MemoryPage(QWidget):
             self._update_data_table()
 
     def _clear_charts(self) -> None:
-        self._memory_history = _empty_history()
-        self._swap_history = _empty_history()
-        self.memory_chart.set_data(self._memory_history)
-        self.memory_chart.set_secondary_data(self._swap_history)
+        self._live.reset("memory:")
+        self.memory_chart.update()
 
     def _add_to_charts(self, overview: MemoryOverview) -> None:
-        percent = overview.used * 100 / overview.total if overview.total else 0.0
-        self._memory_history.append(percent)
-        if overview.swap_total:
-            self._swap_history.append((overview.swap_used or 0) * 100 / overview.swap_total)
-        else:
-            self._swap_history.append(0.0)
-        self.memory_chart.set_data(self._memory_history)
-        self.memory_chart.set_secondary_data(self._swap_history)
+        self._live.add_memory_page_sample(overview.used, overview.total, overview.swap_used,
+                                          overview.swap_total)
+        self.memory_chart.update()
 
     def set_remote_data(self, payload: dict | None) -> None:
         was_remote = self._remote
