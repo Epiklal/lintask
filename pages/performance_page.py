@@ -47,7 +47,6 @@ from widgets.fit_widgets import CurrentPageStack, ElidedLabel, WrappingLabel
 from widgets.live_chart import LiveChart
 from widgets.resource_tile import ResourceTile
 
-_DISK_PALETTE = ["#7fba00", "#3a96dd", "#ff8c00", "#e74856", "#00b294", "#767676"]
 _AXIS_LABELS = {"cpu": N_("% Utilization"), "memory": N_("Memory usage"),
                 "disk": N_("Active time"), "network": N_("Throughput"),
                 "gpu": N_("Utilization")}
@@ -156,6 +155,16 @@ def _cpus_average(values: list, cpus: list) -> float | None:
     """Mean of `values` over the logical CPUs `cpus`; None when none of them has a value."""
     picked = [values[cpu] for cpu in cpus if cpu < len(values) and values[cpu] is not None]
     return sum(picked) / len(picked) if picked else None
+
+
+def _format_mountpoints(mountpoints: list, shown: int = 3) -> str:
+    """"/, /boot/efi", or "/, /home, /srv +2 more" for many; "Not mounted" for none."""
+    if not mountpoints:
+        return tr("Not mounted")
+    text = ", ".join(html.escape(str(mount)) for mount in mountpoints[:shown])
+    if len(mountpoints) > shown:
+        text += " " + tr("+{count} more", count=len(mountpoints) - shown)
+    return text
 
 
 def _ccd_loads(groups: list, per_core: list) -> list[float]:
@@ -506,9 +515,8 @@ class PerformancePage(QWidget):
             "memory": ResourceTile(tr("Memory"), "#68217a"),
         }
         for i, d in enumerate(self._disks):
-            color = _DISK_PALETTE[i % len(_DISK_PALETTE)]
             self.tiles[f"disk:{d['device']}"] = ResourceTile(
-                tr("Disk {index}", index=i), color, detail=d["device"]
+                tr("Disk {index}", index=i), self._chart_colors["disk"], detail=d["device"]
             )
         self.tiles["network"] = ResourceTile(tr("Network"), "#e3a21a")
         # GPU 0 always gets a tile, like Windows; further GPUs (e.g. NVIDIA + AMD) add theirs.
@@ -686,7 +694,7 @@ class PerformancePage(QWidget):
         }
         for i, d in enumerate(self._disks):
             key = f"disk:{d['device']}"
-            self._colors[key] = _DISK_PALETTE[i % len(_DISK_PALETTE)]
+            self._colors[key] = self._chart_colors["disk"]
             self._labels[key] = self._disk_label(i, d)
 
         self._history: dict[str, deque[float]] = {
@@ -770,6 +778,9 @@ class PerformancePage(QWidget):
         self._ccd_histories = []
         self._ccd_charts = []
         if len(groups) < 2:
+            # Also when the CCDs go away (an Intel server after this AMD PC): the per-thread
+            # graphs must lose their CCD rows and names.
+            self._rebuild_core_charts(self._core_count)
             self._update_chart_stack()
             return
         columns = _ccd_grid_columns(len(groups))
@@ -903,7 +914,9 @@ class PerformancePage(QWidget):
         """One tile per shown disk; a remote server may have more disks than this PC."""
         for index in range(len(self._disk_keys), count):
             key = f"disk:#{index}"
-            color = _DISK_PALETTE[index % len(_DISK_PALETTE)]
+            # The scheme's disk colour, like the other disks; a palette colour (orange, red)
+            # would look like a warning.
+            color = self._color_for(key)
             tile = ResourceTile(tr("Disk {index}", index=index), color)
             tile.set_theme(self._dark, self._chart_bg)
             tile.chart.set_line_color(color)
@@ -1110,10 +1123,23 @@ class PerformancePage(QWidget):
         for key, gpu in zip(self._gpu_keys(), gpus):
             if gpu and gpu.get("name"):
                 self.tiles[key].set_detail(gpu["name"])
-        remote_core_count = len((payload.get("system") or {}).get("cpu_per_core") or [])
-        if remote_core_count and remote_core_count != self._core_count:
-            self._rebuild_core_charts(remote_core_count)
+        remote_system = payload.get("system") or {}
+        if remote_system.get("cpu_per_core"):
+            self._sync_cpu_layout(remote_system)
         self.remoteSnapshotReady.emit(payload)
+
+    def _sync_cpu_layout(self, snap: dict) -> None:
+        """Rebuild the thread and CCD graphs when the shown CPU changes: its thread count,
+        CCDs or sockets. All three are taken from the same snapshot, so the server's
+        threads are never grouped by this PC's CCDs."""
+        core_count = len(snap.get("cpu_per_core") or []) or self._core_count
+        groups = snap.get("ccd_cpus") or []
+        sockets = snap.get("cpu_sockets") or 1
+        if (core_count, groups, sockets) == (self._core_count, self._ccd_groups, self._cpu_sockets):
+            return
+        self._core_count = core_count
+        self._cpu_sockets = sockets
+        self._rebuild_ccd_charts(groups)
 
     def _on_remote_error(self, message: str) -> None:
         if self._selected == "cpu":
@@ -1156,13 +1182,10 @@ class PerformancePage(QWidget):
         remote_system = (self._remote_snapshot or {}).get("system")
         snap = remote_system if remote_system is not None else system_snapshot()
 
+        self._sync_cpu_layout(snap)
+        ccd_groups = self._ccd_groups
         for i, pct in enumerate(snap["cpu_per_core"][: self._core_count]):
             self._core_histories[i].append(max(0.0, min(pct, 100.0)))
-        ccd_groups = snap.get("ccd_cpus") or []
-        sockets = snap.get("cpu_sockets") or 1
-        if ccd_groups != self._ccd_groups or sockets != self._cpu_sockets:
-            self._cpu_sockets = sockets
-            self._rebuild_ccd_charts(ccd_groups)
         for history, load in zip(self._ccd_histories, _ccd_loads(ccd_groups, snap["cpu_per_core"])):
             history.append(load)
         shown = self._shown_cpu_graph() if self._selected == "cpu" else ""
@@ -1351,7 +1374,10 @@ class PerformancePage(QWidget):
             f"{tr('Power cycles')}: {_format_or_na(smart.get('power_cycles'), '.0f')}<br>"
             f"{tr('Power-on hours')}: {_format_or_na(smart.get('power_on_hours'), '.0f', ' h')}<br>"
             f"{tr('Used')}: {used_gb:.0f}/{total_gb:.0f} GB<br>"
-            f"{tr('Temperature')}: {_format_or_na(temperature, '.0f', '°C')}"
+            + (f"{tr('Mounted at')}: {_format_mountpoints(disk['mountpoints'])}<br>"
+               # Older servers may not send them.
+               if isinstance(disk.get("mountpoints"), list) else "")
+            + f"{tr('Temperature')}: {_format_or_na(temperature, '.0f', '°C')}"
         )
         if remote and (self._remote_snapshot or {}).get("hardware_ready") is False:
             text += "<br>" + tr("SMART needs the hardware setup on the server: the button "

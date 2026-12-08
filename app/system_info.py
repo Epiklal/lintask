@@ -1835,6 +1835,69 @@ class DiskSmartWorker(StoppableWorker):
             pass
 
 
+def _unescape_mount_field(text: str) -> str:
+    """/proc/self/mountinfo writes a space as \\040, a tab as \\011 and so on."""
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), text)
+
+
+def _disks_of_block(name: str, class_block: str = "/sys/class/block", depth: int = 0) -> list[str]:
+    """The whole disks a block device lives on: sda2 -> [sda]; an LVM or LUKS volume
+    (dm-0) or a software RAID (md0) -> the disks below it."""
+    path = f"{class_block}/{name}"
+    if os.path.exists(f"{path}/partition"):
+        return [os.path.basename(os.path.dirname(os.path.realpath(path)))]
+    try:
+        slaves = sorted(os.listdir(f"{path}/slaves"))
+    except OSError:
+        slaves = []
+    if not slaves or depth > 8:
+        return [name]
+    disks: list[str] = []
+    for slave in slaves:
+        for disk in _disks_of_block(slave, class_block, depth + 1):
+            if disk not in disks:
+                disks.append(disk)
+    return disks
+
+
+def mountpoints_by_disk(mountinfo: str = "/proc/self/mountinfo",
+                        dev_block: str = "/sys/dev/block",
+                        class_block: str = "/sys/class/block") -> dict[str, list[str]]:
+    """Disk name (sda, nvme0n1) -> the folders its file systems are mounted at, in mount order.
+
+    A bind mount of a single folder or file (Docker, Snap, Waydroid) is left out: it is
+    a view of a file system that is already listed. btrfs subvolumes are kept, they look
+    the same in mountinfo but are mounts of their own."""
+    try:
+        with open(mountinfo, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return {}
+    result: dict[str, list[str]] = {}
+    for line in lines:
+        left, _sep, right = line.partition(" - ")
+        fields, rest = left.split(), right.split()
+        if len(fields) < 5 or len(rest) < 2:
+            continue
+        root, mountpoint = _unescape_mount_field(fields[3]), _unescape_mount_field(fields[4])
+        fstype, source = rest[0], _unescape_mount_field(rest[1])
+        if root != "/" and fstype != "btrfs":
+            continue
+        # The device number names the block device; btrfs reports a virtual one, so its
+        # source path (/dev/sda2, /dev/mapper/root) is used instead.
+        block = os.path.realpath(f"{dev_block}/{fields[2]}")
+        name = os.path.basename(block) if os.path.exists(f"{block}/dev") else ""
+        if not name and source.startswith("/dev/"):
+            name = os.path.basename(os.path.realpath(source))
+        if not name:
+            continue
+        for disk in _disks_of_block(name, class_block):
+            mounts = result.setdefault(disk, [])
+            if mountpoint not in mounts:
+                mounts.append(mountpoint)
+    return result
+
+
 def list_physical_disks() -> list[dict]:
     """Enumerate physical block devices, like Windows Task Manager's Disk 0/1/...."""
     disks: list[dict] = []
@@ -1844,17 +1907,7 @@ def list_physical_disks() -> list[dict]:
     except OSError:
         return disks
 
-    partitions_by_disk: dict[str, list[str]] = {}
-    try:
-        partitions = psutil.disk_partitions(all=False)
-    except OSError:
-        partitions = []
-    for part in partitions:
-        dev = part.device.replace("/dev/", "")
-        for name in names:
-            if dev == name or dev.startswith(name):
-                partitions_by_disk.setdefault(name, []).append(part.mountpoint)
-                break
+    partitions_by_disk = mountpoints_by_disk()
 
     for name in names:
         if re.match(r"^(loop|ram|zram|sr\d*|dm-)", name):

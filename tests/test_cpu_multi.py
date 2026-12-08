@@ -546,3 +546,57 @@ class TestCcdGraphs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMountpoints(unittest.TestCase):
+    """Mount points per disk, from /proc/self/mountinfo and the block devices in sysfs."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp)
+        devices = os.path.join(self.tmp, "devices")
+        self.class_block = os.path.join(self.tmp, "class_block")
+        self.dev_block = os.path.join(self.tmp, "dev_block")
+        os.makedirs(self.class_block)
+        os.makedirs(self.dev_block)
+
+        def block(path, number, partition=False, slaves=()):
+            full = os.path.join(devices, path)
+            os.makedirs(full)
+            open(os.path.join(full, "dev"), "w").write(number)
+            if partition:
+                open(os.path.join(full, "partition"), "w").write("1")
+            os.makedirs(os.path.join(full, "slaves"))
+            for slave in slaves:
+                os.symlink(os.path.join(self.class_block, slave), os.path.join(full, "slaves", slave))
+            os.symlink(full, os.path.join(self.class_block, os.path.basename(path)))
+            os.symlink(full, os.path.join(self.dev_block, number))
+
+        block("nvme0n1", "259:0")
+        block("nvme0n1/nvme0n1p1", "259:1", partition=True)
+        block("nvme0n1/nvme0n1p2", "259:2", partition=True)
+        block("sda", "8:0")
+        block("sda/sda1", "8:1", partition=True)
+        block("sdb", "8:16")
+        block("sdb/sdb1", "8:17", partition=True)
+        block("md0", "9:0", slaves=("sda1", "sdb1"))
+        block("dm-0", "253:0", slaves=("md0",))
+        self.mountinfo = os.path.join(self.tmp, "mountinfo")
+        open(self.mountinfo, "w").write(
+            "22 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n"
+            "23 22 259:1 / /boot/efi rw - vfat /dev/nvme0n1p1 rw\n"
+            "24 22 253:0 / /mnt/my\\040data rw - xfs /dev/mapper/vg-data rw\n"
+            "25 22 259:2 /var/lib/docker/x /var/lib/docker/x rw - ext4 /dev/nvme0n1p2 rw\n"
+            "26 22 0:30 / /home rw - btrfs /dev/nvme9n9p9 rw\n"
+            "27 22 0:5 / /proc rw - proc proc rw\n"
+        )
+
+    def test_partitions_raid_lvm_and_bind_mounts(self):
+        result = system_info.mountpoints_by_disk(self.mountinfo, self.dev_block, self.class_block)
+        self.assertEqual(result["nvme0n1"], ["/", "/boot/efi"])
+        self.assertEqual(result["sda"], ["/mnt/my data"])
+        self.assertEqual(result["sdb"], ["/mnt/my data"])
+        self.assertNotIn("proc", result)
+
+    def test_missing_mountinfo(self):
+        self.assertEqual(system_info.mountpoints_by_disk(os.path.join(self.tmp, "nope")), {})

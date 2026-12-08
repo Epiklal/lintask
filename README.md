@@ -913,8 +913,9 @@ The left column shows a small live graph for every device; click one to see deta
     the cache has filled up again. It needs the setup under **Settings → Set up hardware
     data with sudo**.
 - **Disk** (one entry per physical disk): active time; read and write speed,
-  lifetime reads/writes, power cycles, power-on hours, used/total space and
-  temperature (SMART values see [Hardware data notes](#hardware-data-notes)).
+  lifetime reads/writes, power cycles, power-on hours, used/total space, where it is
+  mounted (also through LUKS, LVM and software RAID; bind mounts of Docker or Snap are
+  left out) and temperature (SMART values see [Hardware data notes](#hardware-data-notes)).
 - **Network**: receive (solid line) and send (dashed line). The graph
   scales automatically (shown top right, e.g. `10,0 MBit/s`). Also: adapter, link
   speed, IPv4 address and totals since boot.

@@ -214,6 +214,56 @@ class TestPerformancePageShowsTheServer(EnglishTestCase):
         self.assertNotIn("10.0.0.1", page._last_text["network"])
 
 
+    def test_an_intel_server_shows_no_ccds_of_this_pc(self):
+        """An AMD PC with two CCDs watching an Intel server: the server's 16 threads are
+        not split into this PC's CCDs, and its extra disks get the normal disk colour."""
+        from pages import performance_page
+
+        local = dict(system_info.system_snapshot(), cpu_per_core=[1.0] * 32, cpu_sockets=1,
+                     ccd_temps_c=[50.0, 51.0],
+                     ccd_cpus=[[*range(0, 8), *range(16, 24)], [*range(8, 16), *range(24, 32)]])
+        server = dict(system_info.system_snapshot(), cpu_per_core=[2.0] * 16, cpu_sockets=1,
+                      ccd_temps_c=[], ccd_cpus=[])
+        page = self.make_page()
+        with mock.patch.object(performance_page, "system_snapshot", return_value=local):
+            page._tick()
+        self.assertEqual(len(page._ccd_charts), 2)
+        self.assertIn("CCD", page._core_charts[0]._overlay_text)
+
+        page._remote_enabled = True
+        page._on_remote_snapshot_ready(self.remote_payload(system=server))
+        page._tick()
+        self.assertEqual(page._ccd_groups, [])
+        self.assertEqual(page._ccd_charts, [])
+        self.assertEqual(len(page._core_charts), 16)
+        self.assertEqual([chart._overlay_text for chart in page._core_charts],
+                         [f"CPU {i}" for i in range(16)])
+        self.assertEqual(page._ccd_separators, [])
+        disk_color = page._color_for("disk")
+        for key in page._disk_keys:
+            self.assertEqual(page.tiles[key].chart._line_color.name(), disk_color)
+
+        # Back to this PC: its 32 threads in its two CCDs again.
+        page.set_remote_connection(False, "", 0, "")
+        with mock.patch.object(performance_page, "system_snapshot", return_value=local):
+            page._tick()
+        self.assertEqual(len(page._core_charts), 32)
+        self.assertEqual(len(page._ccd_charts), 2)
+
+    def test_disk_details_list_the_mount_points(self):
+        page = self.make_page()
+        page._remote_enabled = True
+        disks = [dict(disk) for disk in REMOTE_SNAPSHOT_DISKS]
+        disks[0]["mountpoints"] = ["/srv", "/srv/media dir", "/backup", "/a", "/b"]
+        disks[1]["mountpoints"] = []
+        page._on_remote_snapshot_ready(self.remote_payload(disks=disks))
+        page._tick()
+        first, second = page._disk_keys
+        self.assertIn("Mounted at: /srv, /srv/media dir, /backup +2 more",
+                      page._last_text[first])
+        self.assertIn("Mounted at: Not mounted", page._last_text[second])
+
+
 class TestSetupFromTheCommandLine(EnglishTestCase):
     """`lintask --setup-hardware` for a server without a desktop."""
 
