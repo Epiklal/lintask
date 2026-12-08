@@ -5,7 +5,7 @@
 #     sudo zypper install ./dist/lintask-*.noarch.rpm   (openSUSE)
 # PySide6 and psutil come as system packages, so no venv is needed.
 
-%{!?pkg_version: %global pkg_version 1.3.2}
+%{!?pkg_version: %global pkg_version 1.3.3}
 
 Name:           lintask
 Version:        %{pkg_version}
@@ -126,6 +126,9 @@ fi
 %config(noreplace) %attr(600,root,root) %{_sysconfdir}/default/%{name}-server
 
 %changelog
+* Tue Dec 08 2026 Epiklal <https://github.com/Epiklal> - 1.3.3-1
+- The network address of a card in a bridge or bond (e.g. nic0 in vmbr0 on
+  Proxmox) is found on the bridge instead of showing none.
 * Tue Dec 08 2026 Epiklal <https://github.com/Epiklal> - 1.3.2-1
 - Server mode shows the server's own disks (SSD/HDD, activity, SMART), network
   adapter and address, RAM speed and temperature and memory modules; before, these
