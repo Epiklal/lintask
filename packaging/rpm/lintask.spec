@@ -5,7 +5,7 @@
 #     sudo zypper install ./dist/lintask-*.noarch.rpm   (openSUSE)
 # PySide6 and psutil come as system packages, so no venv is needed.
 
-%{!?pkg_version: %global pkg_version 1.3.1}
+%{!?pkg_version: %global pkg_version 1.3.2}
 
 Name:           lintask
 Version:        %{pkg_version}
@@ -126,6 +126,12 @@ fi
 %config(noreplace) %attr(600,root,root) %{_sysconfdir}/default/%{name}-server
 
 %changelog
+* Tue Dec 08 2026 Epiklal <https://github.com/Epiklal> - 1.3.2-1
+- Server mode shows the server's own disks (SSD/HDD, activity, SMART), network
+  adapter and address, RAM speed and temperature and memory modules; before, these
+  came from the PC watching it.
+- A server without a desktop sets up the hardware data with
+  "lintask --setup-hardware".
 * Mon Dec 07 2026 Epiklal <https://github.com/Epiklal> - 1.3.1-1
 - Graph frames stay whole at a scale like 125 percent (e.g. a 1440p screen next to a
   Full HD one); before, the small graphs in the sidebar lost parts of them.
