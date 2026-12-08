@@ -497,6 +497,9 @@ class PerformancePage(QWidget):
         self._smart_worker.snapshotReady.connect(self._on_smart_disk_snapshot_ready)
         self._smart_worker.start()
         disk_keys = [f"disk:{d['device']}" for d in self._disks]
+        # Tile keys in order. A remote server shows its own disks in these tiles and
+        # gets more of them when it has more disks than this PC.
+        self._disk_keys = list(disk_keys)
 
         self.tiles: dict[str, ResourceTile] = {
             "cpu": ResourceTile("CPU", "#00b7c3"),
@@ -684,7 +687,7 @@ class PerformancePage(QWidget):
         for i, d in enumerate(self._disks):
             key = f"disk:{d['device']}"
             self._colors[key] = _DISK_PALETTE[i % len(_DISK_PALETTE)]
-            self._labels[key] = tr("Disk {index} ({device})", index=i, device=d["device"])
+            self._labels[key] = self._disk_label(i, d)
 
         self._history: dict[str, deque[float]] = {
             key: self._live.series(key) for key in self._tile_order
@@ -883,6 +886,55 @@ class PerformancePage(QWidget):
     def _gpu_keys(self) -> list[str]:
         return [key for key in self._tile_order if key.startswith("gpu:")]
 
+    @staticmethod
+    def _disk_label(index: int, disk: dict) -> str:
+        return tr("Disk {index} ({device})", index=index, device=disk.get("device") or "?")
+
+    def _remote_disks(self) -> list[dict] | None:
+        """The server's disks, None while the data comes from this PC (or from a server
+        too old to send them)."""
+        disks = (self._remote_snapshot or {}).get("disks")
+        return disks if isinstance(disks, list) and disks else None
+
+    def _shown_disks(self) -> list[dict]:
+        return self._remote_disks() or self._disks
+
+    def _ensure_disk_tiles(self, count: int) -> None:
+        """One tile per shown disk; a remote server may have more disks than this PC."""
+        for index in range(len(self._disk_keys), count):
+            key = f"disk:#{index}"
+            color = _DISK_PALETTE[index % len(_DISK_PALETTE)]
+            tile = ResourceTile(tr("Disk {index}", index=index), color)
+            tile.set_theme(self._dark, self._chart_bg)
+            tile.chart.set_line_color(color)
+            self._connect_tile(key, tile)
+            self.tiles[key] = tile
+            # Below the last disk, above the network tile.
+            self._nav_side.insertWidget(self._nav_side.indexOf(self.tiles["network"]), tile)
+            self._tile_order.insert(self._tile_order.index("network"), key)
+            self._disk_keys.append(key)
+            self._colors[key] = color
+            self._labels[key] = tr("Disk {index}", index=index)
+            self._history[key] = self._live.series(key)
+            tile.chart.set_data(self._history[key])
+            self._last_text[key] = ""
+            self._subtitles[key] = ""
+        for index, key in enumerate(self._disk_keys):
+            self.tiles[key].setVisible(index < count)
+        if self._kind(self._selected) == "disk" and self.tiles[self._selected].isHidden():
+            self._select("cpu")
+
+    def _show_disk_names(self) -> None:
+        """Labels and tile captions of the disks now shown, the server's or this PC's."""
+        remote = self._remote_disks() is not None
+        for index, (key, disk) in enumerate(zip(self._disk_keys, self._shown_disks())):
+            self._labels[key] = self._disk_label(index, disk)
+            detail = (disk.get("model") or disk.get("device") or tr("Disk")) if remote \
+                else disk.get("device", "")
+            self.tiles[key].set_detail(detail)
+        if self._kind(self._selected) == "disk":
+            self.detail_title.setText(self._labels[self._selected])
+
     def _ensure_gpu_tiles(self, count: int) -> None:
         """Show one tile per GPU; a remote server may have more GPUs than this PC."""
         keys = self._gpu_keys()
@@ -1051,31 +1103,13 @@ class PerformancePage(QWidget):
                 }
         self._latest_gpus = gpus
         self._ensure_gpu_tiles(len(gpus))
-        remote_disks = payload.get("disks")
+        remote_disks = self._remote_disks()
         if remote_disks:
-            for index, local_disk in enumerate(self._disks):
-                tile = self.tiles.get(f"disk:{local_disk['device']}")
-                if tile is not None:
-                    tile.setVisible(index < len(remote_disks))
-            selected_disk = self._selected.startswith("disk:")
-            if selected_disk:
-                selected_index = next(
-                    (index for index, disk in enumerate(self._disks)
-                     if f"disk:{disk['device']}" == self._selected),
-                    len(remote_disks),
-                )
-                if selected_index >= len(remote_disks):
-                    self._select("cpu")
+            self._ensure_disk_tiles(len(remote_disks))
+            self._show_disk_names()
         for key, gpu in zip(self._gpu_keys(), gpus):
             if gpu and gpu.get("name"):
                 self.tiles[key].set_detail(gpu["name"])
-        for index, disk in enumerate(payload.get("disks") or []):
-            if index >= len(self._disks):
-                break
-            key = f"disk:{self._disks[index]['device']}"
-            if key in self.tiles:
-                label = disk.get("model") or disk.get("device") or tr("Disk")
-                self.tiles[key].set_detail(label)
         remote_core_count = len((payload.get("system") or {}).get("cpu_per_core") or [])
         if remote_core_count and remote_core_count != self._core_count:
             self._rebuild_core_charts(remote_core_count)
@@ -1095,10 +1129,8 @@ class PerformancePage(QWidget):
         if not enabled:
             self._latest_gpus = []
             self._ensure_gpu_tiles(self._gpu_worker.gpu_count)
-            for disk in self._disks:
-                tile = self.tiles.get(f"disk:{disk['device']}")
-                if tile is not None:
-                    tile.setVisible(True)
+            self._ensure_disk_tiles(len(self._disks))
+            self._show_disk_names()
             self.remoteSnapshotReady.emit({"remote_disabled": True})
             return
         self._remote_worker = RemoteSnapshotWorker(host, port, token, parent=self)
@@ -1157,7 +1189,12 @@ class PerformancePage(QWidget):
             net_tile.chart.advance_grid()
             net_tile.chart.update()
 
-        net_info = get_primary_network_info()
+        if self._remote_snapshot is not None:
+            # The server's adapter and address; older servers don't send them.
+            net_info = self._remote_snapshot.get("network") or {
+                "name": "", "speed_mbps": None, "ipv4": None}
+        else:
+            net_info = get_primary_network_info()
 
         gpu_values = {}
         for index, key in enumerate(self._gpu_keys()):
@@ -1190,6 +1227,12 @@ class PerformancePage(QWidget):
             ccd_watts = self._remote_snapshot.get("ccd_powers_w") or []
         # With several CPUs the big value is the hottest one; each is listed on the right.
         temp_label = tr("Highest temperature") if len(cpu_temps) > 1 else tr("Temperature")
+        ram_speed = self._ram_speed_mhz
+        ram_temp, ram_temp_count = self._ram_temp_c, self._ram_temp_sensor_count
+        if self._remote_snapshot is not None:
+            ram_speed = self._remote_snapshot.get("ram_speed_mhz")
+            ram_temp = self._remote_snapshot.get("ram_temp_c")
+            ram_temp_count = self._remote_snapshot.get("ram_temp_sensor_count") or 0
         cpu_model = tr(
             (self._remote_snapshot or {}).get("cpu_model") or self._cpu_model
         )
@@ -1224,9 +1267,9 @@ class PerformancePage(QWidget):
                     self._memory_view.overview if self._memory_view
                     else overview_from_remote(snap)))
                 + f"{tr('Speed')}: "
-                f"{_format_or_na(self._ram_speed_mhz, '.0f', ' MT/s')}<br>"
-                f"{tr('RAM temperature')}: {_format_or_na(self._ram_temp_c, '.0f', '°C')}"
-                f"{tr(' ({count} modules)', count=self._ram_temp_sensor_count) if self._ram_temp_sensor_count else ''}",
+                f"{_format_or_na(ram_speed, '.0f', ' MT/s')}<br>"
+                f"{tr('RAM temperature')}: {_format_or_na(ram_temp, '.0f', '°C')}"
+                f"{tr(' ({count} modules)', count=ram_temp_count) if ram_temp_count else ''}",
             ),
             "network": (
                 None,  # history is appended above (unscaled KBit/s)
@@ -1243,19 +1286,18 @@ class PerformancePage(QWidget):
             ),
             **gpu_values,
         }
-        for i, d in enumerate(self._disks):
-            key = f"disk:{d['device']}"
-            remote_disks = (self._remote_snapshot or {}).get("disks") or []
-            remote_disk = remote_disks[i] if i < len(remote_disks) else None
-            values[key] = self._disk_stat(key, remote_disk or d, elapsed)
+        remote = self._remote_disks() is not None
+        shown_disks = list(zip(self._disk_keys, self._shown_disks()))
+        for key, disk in shown_disks:
+            values[key] = self._disk_stat(key, disk, elapsed, remote=remote)
 
         self._subtitles["cpu"] = cpu_model
         self._subtitles["memory"] = f"{format_decimal(snap['mem_total_gb'])} GB"
         self._subtitles["network"] = net_info["name"] if net_info else ""
         self.tiles["network"].set_detail(self._subtitles["network"])
-        for i, d in enumerate(self._disks):
+        for key, d in shown_disks:
             kind = ", ".join(p for p in (d.get("interface", ""), d.get("kind", "")) if p)
-            self._subtitles[f"disk:{d['device']}"] = d.get("model", "") + (f" ({kind})" if kind else "")
+            self._subtitles[key] = d.get("model", "") + (f" ({kind})" if kind else "")
         self.detail_subtitle.setText(self._subtitles.get(self._selected, ""))
 
         for key, (value, text) in values.items():
@@ -1265,33 +1307,42 @@ class PerformancePage(QWidget):
             if text:
                 self._last_text[key] = text
 
-        _value, text = values[self._selected]
+        _value, text = values.get(self._selected, (None, ""))
         if text:
             self.detail_info.set_text(text)
         self._update_axis_max()
         self.detail_chart.advance_grid()
         self.detail_chart.update()
 
-    def _disk_stat(self, key: str, disk: dict, elapsed: float) -> tuple[float, str]:
-        io_now = disk_io_counters_per_device().get(disk["device"])
-        active_percent, read_rate, write_rate = self._live.disk_rates(
-            disk["device"], io_now, elapsed)
-
-        used_bytes, total_bytes = disk_usage_for_mounts(disk["mountpoints"])
+    def _disk_stat(self, key: str, disk: dict, elapsed: float,
+                   remote: bool = False) -> tuple[float, str]:
+        device = disk.get("device", "")
+        if remote:
+            # Everything about a server's disk comes from the server: this PC may have a
+            # disk of the same name, whose counters, usage and SMART values don't belong here.
+            io_now = ((self._remote_snapshot or {}).get("disk_io") or {}).get(device)
+            active_percent, read_rate, write_rate = self._live.disk_rates(
+                f"remote:{device}", io_now, elapsed)
+            used_bytes, total_bytes = disk.get("used_bytes") or 0, disk.get("total_bytes") or 0
+            smart = disk.get("smart") or {}
+        else:
+            io_now = disk_io_counters_per_device().get(device)
+            active_percent, read_rate, write_rate = self._live.disk_rates(device, io_now, elapsed)
+            used_bytes, total_bytes = disk_usage_for_mounts(disk.get("mountpoints") or [])
+            smart = self._smart_disk_stats.get(device, {})
         used_gb = used_bytes / (1024**3)
-        total_gb = (total_bytes or disk["total_bytes"]) / (1024**3)
+        total_gb = (total_bytes or disk.get("total_bytes") or 0) / (1024**3)
 
         info = disk.get("interface", "")
         kind = disk.get("kind", "")
         subtitle = ", ".join(p for p in (info, kind) if p)
-        smart = self._smart_disk_stats.get(disk["device"], {})
         temperature = smart.get("temp_c", disk.get("temp_c"))
         read_total = smart.get("read_bytes_total")
         write_total = smart.get("write_bytes_total")
         read_total_text = f"{read_total / (1024 ** 4):.2f} TB" if read_total is not None else tr("Not available")
         write_total_text = f"{write_total / (1024 ** 4):.2f} TB" if write_total is not None else tr("Not available")
         text = (
-            f"{disk['model']}" + (f" ({subtitle})" if subtitle else "") + "<br>"
+            f"{disk.get('model') or device}" + (f" ({subtitle})" if subtitle else "") + "<br>"
             f"{tr('Activity')}: {active_percent:.0f}%<br>"
             f"{tr('Read')}: {read_rate:.1f} MB/s<br>"
             f"{tr('Write')}: {write_rate:.1f} MB/s<br>"
@@ -1302,6 +1353,9 @@ class PerformancePage(QWidget):
             f"{tr('Used')}: {used_gb:.0f}/{total_gb:.0f} GB<br>"
             f"{tr('Temperature')}: {_format_or_na(temperature, '.0f', '°C')}"
         )
+        if remote and (self._remote_snapshot or {}).get("hardware_ready") is False:
+            text += "<br>" + tr("SMART needs the hardware setup on the server: the button "
+                                "in its settings or \"lintask --setup-hardware\"")
         return active_percent, text
 
     def _format_gpu_text(self, gpu: dict | None, gpu_percent: float) -> str:

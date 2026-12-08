@@ -399,6 +399,12 @@ GERMAN = {
     "Hardware": "Hardware",
     "Modules": "Module",
     "Only shown for this PC": "Nur für diesen PC sichtbar",
+    "Needs the hardware setup on the server: the button in its settings or \"lintask --setup-hardware\"": "Braucht die Hardware-Einrichtung auf dem Server: den Knopf in dessen Einstellungen oder „lintask --setup-hardware“",
+    "SMART needs the hardware setup on the server: the button in its settings or \"lintask --setup-hardware\"": "SMART braucht die Hardware-Einrichtung auf dem Server: den Knopf in dessen Einstellungen oder „lintask --setup-hardware“",
+    "Sets up this PC only. For the SMART and memory data of a server, click this button in Lintask on the server, or run \"lintask --setup-hardware\" there on a server without a desktop.": "Richtet nur diesen PC ein. Für die SMART- und Arbeitsspeicherdaten eines Servers klicke diesen Knopf in Lintask auf dem Server oder führe dort auf einem Server ohne Desktop „lintask --setup-hardware“ aus.",
+    "Run this as the user the server runs as, not as root: lintask --setup-hardware": "Bitte als der Benutzer ausführen, unter dem der Server läuft, nicht als root: lintask --setup-hardware",
+    "Unknown user: {name}": "Unbekannter Benutzer: {name}",
+    "Note: SMART and memory details are not set up on this computer. Run \"lintask --setup-hardware\" once as the user the server runs as.": "Hinweis: SMART- und Arbeitsspeicherdetails sind auf diesem Computer nicht eingerichtet. Führe einmal „lintask --setup-hardware“ als der Benutzer aus, unter dem der Server läuft.",
     "Needs \"Set up hardware data with sudo\" under Settings":
         "Braucht „Hardwaredaten mit sudo einrichten“ unter Einstellungen",
 

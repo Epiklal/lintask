@@ -9,11 +9,15 @@ and with the common terminal emulators.
 """
 from __future__ import annotations
 
+import getpass
+import grp
 import os
+import pwd
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -221,7 +225,44 @@ def _rapl_steps(group: str) -> list[str]:
     ]
 
 
-def setup_script(helper_source: str, username: str, group: str) -> str:
+def helper_source() -> str:
+    """The helper script shipped with this copy of Lintask, which the setup installs."""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "scripts", "lintask-smartctl")
+
+
+def hardware_readable() -> bool:
+    """Whether SMART and memory data can be read: through the sudo rule of the setup, or
+    directly because Lintask runs as root (e.g. a server started with sudo)."""
+    return os.geteuid() == 0 or smart_helper() is not None
+
+
+def run_setup_from_cli(run=subprocess.call) -> int:
+    """`lintask --setup-hardware`: the setup of the settings button, in this terminal, for
+    a server without a desktop. Under sudo it sets up the user who called sudo."""
+    if not shutil.which("sudo"):
+        print(tr("sudo is not installed - the setup needs sudo."), file=sys.stderr)
+        return 1
+    if os.geteuid() == 0:
+        username = os.environ.get("SUDO_USER") or ""
+        if not username or username == "root":
+            print(tr("Run this as the user the server runs as, not as root: "
+                     "lintask --setup-hardware"), file=sys.stderr)
+            return 1
+        try:
+            group = grp.getgrgid(pwd.getpwnam(username).pw_gid).gr_name
+        except KeyError:
+            print(tr("Unknown user: {name}", name=username), file=sys.stderr)
+            return 1
+    else:
+        username = getpass.getuser()
+        group = grp.getgrgid(os.getgid()).gr_name
+    script = setup_script(helper_source(), username, group, wait_at_end=False)
+    return 0 if run(["bash", "-c", script]) == 0 else 1
+
+
+def setup_script(helper_source: str, username: str, group: str,
+                 wait_at_end: bool = True) -> str:
     """Bash script for the setup. The sudo rule is syntax-checked *before* it is
     installed, so a broken rule can never lock the user out of sudo."""
     helper = _setup_helper()
@@ -259,5 +300,7 @@ def setup_script(helper_source: str, username: str, group: str) -> str:
         "fi",
         *_rapl_steps(group),
         'rm -f "$tmp"',
-        "echo; read -r -p " + shlex.quote(tr("Press Enter to close ")) + " _",
+        # The terminal the settings button opens would close before anything can be read.
+        *(["echo; read -r -p " + shlex.quote(tr("Press Enter to close ")) + " _"]
+          if wait_at_end else []),
     ])

@@ -25,6 +25,10 @@ def _enable_stack_dumps() -> None:
 
 def main() -> int:
     _enable_stack_dumps()
+    if "--setup-hardware" in sys.argv[1:]:
+        # For a server without a desktop, where the button in the settings is out of reach.
+        from app.hardware_setup import run_setup_from_cli
+        return run_setup_from_cli()
     if "--server" in sys.argv[1:]:
         server_args = [arg for arg in sys.argv[1:] if arg != "--server"]
         server_from_args(server_args)

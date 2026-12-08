@@ -5,7 +5,6 @@ import getpass
 import grp
 import os
 import shutil
-from pathlib import Path
 
 from PySide6.QtCore import QProcess, Qt, Signal
 from PySide6.QtGui import QFontDatabase
@@ -26,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.hardware_setup import setup_script, terminal_command
+from app.hardware_setup import helper_source, setup_script, terminal_command
 from app.i18n import N_, tr
 from app import login_autostart, tray, ui_scale
 from app.remote_client import DiscoveryWorker
@@ -265,9 +264,16 @@ class SettingsPage(QWidget):
         self.smart_setup_button.clicked.connect(self._setup_smart_access)
         self.smart_status = QLabel(self._smart_status_text())
         self.smart_status.setWordWrap(True)
+        # The setup only ever changes this PC; a server needs its own.
+        smart_where = QLabel(tr(
+            "Sets up this PC only. For the SMART and memory data of a server, click this "
+            "button in Lintask on the server, or run \"lintask --setup-hardware\" there "
+            "on a server without a desktop."))
+        smart_where.setWordWrap(True)
         smart_form = QFormLayout(smart_box)
         smart_form.addRow(self.smart_setup_button)
         smart_form.addRow(self.smart_status)
+        smart_form.addRow(smart_where)
 
         custom_qss_box = QGroupBox(tr("Custom style (QSS)"))
         self.custom_qss_edit = QPlainTextEdit(settings.custom_qss)
@@ -474,9 +480,8 @@ class SettingsPage(QWidget):
         if not shutil.which("sudo"):
             self.smart_status.setText(tr("sudo is not installed - the setup needs sudo."))
             return
-        helper_source = Path(__file__).resolve().parents[1] / "scripts" / "lintask-smartctl"
         group = grp.getgrgid(os.getgid()).gr_name
-        script = setup_script(str(helper_source), getpass.getuser(), group)
+        script = setup_script(helper_source(), getpass.getuser(), group)
         command = terminal_command(script)
         if command is None or not QProcess.startDetached(command[0], command[1:]):
             # No known terminal emulator: show the commands so they can be run by hand.

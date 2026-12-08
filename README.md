@@ -231,8 +231,17 @@ Alacritty, foot, xterm) to ask for your password. The sudo rule is checked with
 terminal is found, the application shows the commands to run yourself. `sudo` must
 be installed.
 
-On a server without a desktop, run the same setup manually from the project folder
-(after installing `smartmontools` and `dmidecode` with your package manager). With
+On a server without a desktop, run the same setup in the terminal, as the user the
+server runs as (it asks for your sudo password):
+
+```bash
+lintask --setup-hardware
+```
+
+(From a cloned repository: `./run.sh --setup-hardware`.) Under `sudo` it sets up the
+user who called `sudo`. A server running as root reads SMART and memory data without
+any setup. To do it by hand instead, install `smartmontools` and `dmidecode` with your
+package manager and run the following from the project folder. With
 the .deb or the Arch package, skip the two `install` lines and write the packaged
 helper (`/usr/libexec/lintask/lintask-smartctl`, on Arch
 `/usr/lib/lintask/lintask-smartctl`) into the sudo rule instead:
@@ -1160,8 +1169,8 @@ DynamicUser=no
 User=youruser
 ```
 
-then restart it with `sudo systemctl restart lintask-server` and set up the
-helper and sudo rule for that user (see the end of this section).
+then restart it with `sudo systemctl restart lintask-server` and, logged in as that
+user, run `lintask --setup-hardware` once.
 
 **Installer script:** create `/etc/systemd/system/lintask-server.service`
 (adjust the path and user):
@@ -1192,9 +1201,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now lintask-server
 ```
 
-For SMART and RAM details on the server, set up the helper and sudo rule once with
-the manual commands in [What gets installed](#what-gets-installed) (run them as the
-user that runs the server).
+For SMART and RAM details on the server, run `lintask --setup-hardware` once as the
+user that runs the server. Until then the server says so when it starts, and the
+desktop shows the hint at the server's disks and memory modules.
 
 ### Limits for remote benchmarks
 

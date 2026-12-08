@@ -134,6 +134,75 @@ def shared_snapshot(collect, max_age: float = SNAPSHOT_CACHE_SECONDS):
     return snapshot
 
 
+class HardwareCache:
+    """SMART values and the memory modules of the server, read in a thread of their own:
+    smartctl and dmidecode go through sudo and can take seconds, which no snapshot waits for.
+
+    The readers are passed in, so the tests need neither sudo nor real disks."""
+
+    def __init__(self, devices: list[str], read_smart, read_dmi, ready,
+                 interval: float = 60.0, retry: float = 5.0):
+        self._devices = devices
+        self._read_smart = read_smart
+        self._read_dmi = read_dmi
+        self._ready = ready
+        self._interval = interval
+        self._retry = retry
+        self._lock = threading.Lock()
+        self._smart: dict[str, dict] = {}
+        self._dmi_text: str | None = None
+        self._is_ready = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="lintask-hardware", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def refresh(self) -> None:
+        is_ready = bool(self._ready())
+        smart = {}
+        for device in self._devices:
+            if self._stop.is_set():
+                return
+            try:
+                smart[device] = self._read_smart(device) or {}
+            except Exception:  # noqa: BLE001 - one broken disk must not end the thread
+                smart[device] = {}
+        try:
+            dmi_text = self._read_dmi()
+        except Exception:  # noqa: BLE001
+            dmi_text = None
+        with self._lock:
+            self._smart = smart
+            self._dmi_text = dmi_text
+            self._is_ready = is_ready
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.refresh()
+            # Nothing readable yet: notice a setup that runs on the server right now.
+            self._stop.wait(self._interval if self.ready else self._retry)
+
+    @property
+    def ready(self) -> bool:
+        """Whether the hardware setup was done on the server, as of the last refresh."""
+        with self._lock:
+            return self._is_ready
+
+    def smart(self, device: str) -> dict:
+        with self._lock:
+            return dict(self._smart.get(device) or {})
+
+    @property
+    def dmi_text(self) -> str | None:
+        with self._lock:
+            return self._dmi_text
+
+
 def startup_warnings(host: str, token: str | None) -> list[str]:
     warnings = []
     try:
@@ -290,15 +359,23 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
         GpuSystemMonitor,
         ProcessWorker,
         get_cpu_model_name,
+        _smartctl_disk_stats,
+        disk_io_counters_per_device,
         get_cpu_temperatures,
+        get_primary_network_info,
+        get_ram_temperature,
         list_physical_disks,
         list_autostart_entries,
         list_gpus,
         list_hardware_sensors,
         list_ram_sensors,
         poll_gpus,
+        ram_speed_from_dmi,
+        read_dmi_memory,
         system_snapshot,
     )
+    from app.hardware_setup import hardware_readable
+    from app.memory_info import parse_dmi_memory, read_meminfo, read_swaps
     from pages.services_page import ServiceListWorker
     from pages.benchmarks_page import BenchmarkWorker
 
@@ -311,6 +388,17 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
     service_worker = ServiceListWorker()
     cpu_power_monitor = CpuPowerMonitor()
     ccd_power_monitor = CcdPowerMonitor()
+    hardware = HardwareCache(
+        [disk["device"] for disk in list_physical_disks()],
+        read_smart=lambda device: _smartctl_disk_stats(device, use_sudo=False),
+        read_dmi=read_dmi_memory,
+        ready=hardware_readable,
+    )
+    hardware.start()
+
+    def memory_hardware() -> dict | None:
+        parsed = parse_dmi_memory(hardware.dmi_text) if hardware.dmi_text else None
+        return asdict(parsed) if parsed and parsed.slots_total else None
 
     def full_snapshot() -> dict:
         process_worker._sync_process_table()
@@ -324,6 +412,11 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
         cpu_power_reason = cpu_power_monitor.unavailable_reason()
         cpu_temps = get_cpu_temperatures()
         system = system_snapshot()
+        disks = list_physical_disks()
+        for disk in disks:
+            disk["smart"] = hardware.smart(disk["device"])
+        io_counters = disk_io_counters_per_device()
+        ram_temp_c, ram_temp_count = get_ram_temperature()
         return {
             "system": system,
             "cpu_model": get_cpu_model_name(),
@@ -343,7 +436,18 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
             "docker": [asdict(row) for row in docker_rows],
             "docker_error": docker_error,
             "autostart": [asdict(entry) for entry in list_autostart_entries()],
-            "disks": list_physical_disks(),
+            "disks": disks,
+            "disk_io": {disk["device"]: io_counters[disk["device"]]
+                        for disk in disks if disk["device"] in io_counters},
+            "network": get_primary_network_info(),
+            "ram_speed_mhz": ram_speed_from_dmi(hardware.dmi_text),
+            "ram_temp_c": ram_temp_c,
+            "ram_temp_sensor_count": ram_temp_count,
+            "memory_hardware": memory_hardware(),
+            "meminfo": read_meminfo(),
+            "swaps": [asdict(device) for device in read_swaps()],
+            # False: the server lacks the hardware setup for SMART and RAM.
+            "hardware_ready": hardware.ready,
         }
 
     MonitoringHandler.snapshot = shared_snapshot(full_snapshot)
@@ -374,6 +478,10 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
               flush=True)
     for warning in startup_warnings(host, token):
         print(warning, flush=True)
+    if not hardware_readable():
+        print(tr("Note: SMART and memory details are not set up on this computer. Run "
+                 "\"lintask --setup-hardware\" once as the user the server runs as."),
+              flush=True)
     if managed:
         print(READY_LINE, flush=True)
     else:
@@ -384,6 +492,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
         print(tr("\nServer is shutting down."), flush=True)
     finally:
         server.server_close()
+        hardware.stop()
         if responder:
             responder.stop()
         if history:

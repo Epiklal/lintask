@@ -275,6 +275,44 @@ def parse_dmi_memory(text: str) -> MemoryHardware:
                           slots_total=slots, modules=tuple(modules))
 
 
+def remote_memory_data(payload: dict) -> tuple[dict[str, int], list[SwapDevice],
+                                               MemoryHardware | None]:
+    """meminfo, swap devices and memory modules a server sent, checked: anything that is
+    missing (older servers) or malformed is left out instead of breaking the page."""
+    meminfo = payload.get("meminfo")
+    meminfo = {key: value for key, value in meminfo.items()
+               if isinstance(key, str) and isinstance(value, int)} \
+        if isinstance(meminfo, dict) else {}
+    swaps = []
+    for device in payload.get("swaps") or []:
+        try:
+            swaps.append(SwapDevice(name=str(device["name"]), type=str(device["type"]),
+                                    size=int(device["size"]), used=int(device["used"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    hardware = None
+    data = payload.get("memory_hardware")
+    if isinstance(data, dict):
+        try:
+            modules = tuple(
+                MemoryModule(**{key: (int(value) if key == "size" else str(value))
+                                for key, value in module.items()
+                                if key in MemoryModule.__dataclass_fields__})
+                for module in data.get("modules") or [])
+            max_capacity = data.get("max_capacity")
+            hardware = MemoryHardware(
+                max_capacity=int(max_capacity) if max_capacity is not None else None,
+                error_correction=str(data.get("error_correction") or ""),
+                slots_total=int(data.get("slots_total") or 0),
+                modules=modules,
+            )
+        except (AttributeError, TypeError, ValueError):
+            hardware = None
+        if hardware is not None and not hardware.slots_total:
+            hardware = None
+    return meminfo, swaps, hardware
+
+
 def read_memory_hardware() -> MemoryHardware | None:
     """None if the module data cannot be read, which needs the setup under Settings."""
     text = read_dmi_memory()
@@ -356,7 +394,7 @@ def memory_data_sections(
     swaps: list[SwapDevice],
     hardware: MemoryHardware | None,
     ram_sensors: list[dict] | None,
-    remote: bool = False,
+    remote: bool | str = False,
 ) -> list[tuple[str, list[tuple[str, str]]]]:
     """What is known beyond memory_summary_rows as (section, [(label, value)]), already translated."""
     def from_meminfo(*items: tuple[str, str]) -> list[tuple[str, str]]:
@@ -395,6 +433,10 @@ def memory_data_sections(
         sections.append((tr("Hardware"), _hardware_rows(hardware)))
         sections += [(_module_title(module, number), _module_rows(module))
                      for number, module in enumerate(hardware.modules, 1)]
+    elif remote == "needs_setup":
+        sections.append((tr("Hardware"), [(tr("Modules"), tr(
+            "Needs the hardware setup on the server: the button in its settings or "
+            "\"lintask --setup-hardware\""))]))
     elif remote:
         sections.append((tr("Hardware"), [(tr("Modules"), tr("Only shown for this PC"))]))
     else:

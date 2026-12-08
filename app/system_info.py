@@ -1646,14 +1646,13 @@ def read_dmi_memory() -> str | None:
     return None
 
 
-def get_ram_speed_mhz() -> int | None:
-    """Configured DIMM speed via the restricted hardware helper when available."""
-    out = read_dmi_memory()
-    if out is None:
+def ram_speed_from_dmi(text: str | None) -> int | None:
+    """Configured DIMM speed in MT/s from "dmidecode -t memory" output."""
+    if not text:
         return None
     configured_speeds = []
     reported_speeds = []
-    for line in out.splitlines():
+    for line in text.splitlines():
         line = line.strip()
         if line.startswith("Configured Memory Speed:"):
             match = re.search(r"(\d+)\s*(MT/s|MHz)", line)
@@ -1665,6 +1664,11 @@ def get_ram_speed_mhz() -> int | None:
                 reported_speeds.append(int(match.group(1)))
     speeds = configured_speeds or reported_speeds
     return max(speeds) if speeds else None
+
+
+def get_ram_speed_mhz() -> int | None:
+    """Configured DIMM speed via the restricted hardware helper when available."""
+    return ram_speed_from_dmi(read_dmi_memory())
 
 
 def _is_ram_chip(chip: str) -> bool:

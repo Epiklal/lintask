@@ -32,6 +32,7 @@ from app.memory_info import (
     read_meminfo,
     read_overview,
     read_swaps,
+    remote_memory_data,
 )
 from app.themes import WIN10_CHART_COLORS
 from widgets.live_chart import LiveChart
@@ -107,6 +108,10 @@ class MemoryPage(QWidget):
         self._overview: MemoryOverview = read_overview()
         self._remote = False
         self._remote_sensors: list[dict] | None = None
+        self._remote_meminfo: dict[str, int] = {}
+        self._remote_swaps: list = []
+        self._remote_hardware = None
+        self._remote_needs_setup = False
         self._hardware = None
         self._ram_sensors: list[dict] = []
         self._data_labels: list[tuple[str, str | None]] = []
@@ -200,6 +205,10 @@ class MemoryPage(QWidget):
             return
         system = payload.get("system")
         self._remote_sensors = payload.get("ram_sensors")
+        self._remote_meminfo, self._remote_swaps, self._remote_hardware = \
+            remote_memory_data(payload)
+        # Older servers say nothing about their setup and send no modules.
+        self._remote_needs_setup = payload.get("hardware_ready") is False
         if not system:
             return
         overview = overview_from_remote(system)
@@ -211,8 +220,9 @@ class MemoryPage(QWidget):
     def _update_data_table(self) -> None:
         if self._remote:
             # An older server does not send this field, which says nothing about its sensors.
-            sections = memory_data_sections(self._overview, {}, [], None, self._remote_sensors,
-                                            remote=True)
+            sections = memory_data_sections(
+                self._overview, self._remote_meminfo, self._remote_swaps, self._remote_hardware,
+                self._remote_sensors, remote="needs_setup" if self._remote_needs_setup else True)
         else:
             sections = memory_data_sections(self._overview, read_meminfo(), read_swaps(),
                                             self._hardware, self._ram_sensors)
