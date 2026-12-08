@@ -275,5 +275,37 @@ class TestSetupFromTheCommandLine(EnglishTestCase):
         self.assertIn("read -r -p", script)
 
 
+class TestNetworkAddressOfABridgedCard(unittest.TestCase):
+    """Proxmox: the busy card nic0 has no address, the bridge vmbr0 it is in has one."""
+
+    def info(self, masters):
+        import socket
+        from types import SimpleNamespace as NS
+
+        counters = {"nic0": NS(bytes_sent=10 ** 9, bytes_recv=10 ** 9),
+                    "vmbr0": NS(bytes_sent=10, bytes_recv=10),
+                    "lo": NS(bytes_sent=10 ** 12, bytes_recv=10 ** 12)}
+        stats = {name: NS(isup=True, speed=1000 if name == "nic0" else 0) for name in counters}
+        addrs = {"vmbr0": [NS(family=socket.AF_INET6, address="fe80::1"),
+                           NS(family=socket.AF_INET, address="192.168.178.174")],
+                 "lo": [NS(family=socket.AF_INET, address="127.0.0.1")]}
+        with mock.patch.object(system_info.psutil, "net_io_counters", return_value=counters), \
+                mock.patch.object(system_info.psutil, "net_if_stats", return_value=stats), \
+                mock.patch.object(system_info.psutil, "net_if_addrs", return_value=addrs), \
+                mock.patch.object(system_info, "_master_interface", side_effect=masters.get):
+            return system_info.get_primary_network_info()
+
+    def test_the_bridge_gives_the_address(self):
+        info = self.info({"nic0": "vmbr0"})
+        self.assertEqual((info["name"], info["ipv4"], info["speed_mbps"]),
+                         ("nic0", "192.168.178.174", 1000))
+
+    def test_a_card_outside_any_bridge_has_no_address(self):
+        self.assertIsNone(self.info({})["ipv4"])
+
+    def test_a_loop_of_masters_ends(self):
+        self.assertIsNone(self.info({"nic0": "bond0", "bond0": "nic0"})["ipv4"])
+
+
 if __name__ == "__main__":
     unittest.main()

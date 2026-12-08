@@ -1930,6 +1930,14 @@ def disk_io_counters_per_device() -> dict[str, dict]:
     }
 
 
+def _master_interface(name: str) -> str | None:
+    """The bridge or bond a network interface is a port of, if any."""
+    try:
+        return os.path.basename(os.readlink(f"/sys/class/net/{name}/master"))
+    except OSError:
+        return None
+
+
 def get_primary_network_info() -> dict | None:
     """Pick the busiest non-virtual, up network interface and report its details."""
     ignore_prefixes = ("lo", "docker", "veth", "br-", "virbr", "tun", "tap")
@@ -1950,10 +1958,16 @@ def get_primary_network_info() -> dict | None:
     best = max(candidates, key=lambda n: io_counters[n].bytes_sent + io_counters[n].bytes_recv)
 
     ipv4 = None
-    for addr in if_addrs.get(best, []):
-        if addr.family == socket.AF_INET:
-            ipv4 = addr.address
-            break
+    # A card in a bridge or bond (Proxmox: nic0 in vmbr0) has no address of its own;
+    # the bridge it hangs on carries it.
+    name, seen = best, set()
+    while name and name not in seen and ipv4 is None:
+        seen.add(name)
+        for addr in if_addrs.get(name, []):
+            if addr.family == socket.AF_INET:
+                ipv4 = addr.address
+                break
+        name = _master_interface(name)
 
     speed = if_stats[best].speed
     return {"name": best, "speed_mbps": speed if speed > 0 else None, "ipv4": ipv4}
