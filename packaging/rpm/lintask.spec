@@ -5,7 +5,7 @@
 #     sudo zypper install ./dist/lintask-*.noarch.rpm   (openSUSE)
 # PySide6 and psutil come as system packages, so no venv is needed.
 
-%{!?pkg_version: %global pkg_version 1.3.3}
+%{!?pkg_version: %global pkg_version 1.3.4}
 
 Name:           lintask
 Version:        %{pkg_version}
@@ -126,6 +126,11 @@ fi
 %config(noreplace) %attr(600,root,root) %{_sysconfdir}/default/%{name}-server
 
 %changelog
+* Wed Dec 09 2026 Epiklal <https://github.com/Epiklal> - 1.3.4-1
+- NVIDIA cards show their PCIe link, PCIe receive and send rates and the JPEG
+  engine load; before, an invalid nvidia-smi field hid all PCIe data.
+- Server view: no CPU core groups of the local PC, one colour for all disks,
+  and the mount points of each disk.
 * Tue Dec 08 2026 Epiklal <https://github.com/Epiklal> - 1.3.3-1
 - The network address of a card in a bridge or bond (e.g. nic0 in vmbr0 on
   Proxmox) is found on the bridge instead of showing none.
