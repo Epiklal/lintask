@@ -1,0 +1,39 @@
+#!/bin/sh
+# Makes the Lintask menu entry show up at once in running KDE Plasma sessions.
+# Plasma reads its application menu from a per-user cache (ksycoca) and often does
+# not notice a .desktop file that a package manager added, so the entry would only
+# appear after logging out and in again. This rebuilds the cache for every running
+# plasmashell, as its user and with its environment (the menu prefix and data dirs
+# decide which cache file it reads). Other desktops pick the entry up by themselves.
+# Called by the package scripts after installing or removing; never fails.
+# LINTASK_PROC_ROOT is for the tests.
+
+PROC="${LINTASK_PROC_ROOT:-/proc}"
+
+command -v runuser >/dev/null 2>&1 || exit 0
+
+for comm in "$PROC"/[0-9]*/comm; do
+    [ -r "$comm" ] || continue
+    [ "$(cat "$comm" 2>/dev/null)" = plasmashell ] || continue
+    dir="${comm%/comm}"
+    uid="$(stat -c %u "$dir" 2>/dev/null)" || continue
+    [ "$uid" != 0 ] || continue
+    user="$(getent passwd "$uid" | cut -d: -f1)"
+    [ -n "$user" ] || continue
+    # Plasma 6, else Plasma 5.
+    tool=
+    for candidate in kbuildsycoca6 kbuildsycoca5; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            tool="$candidate"
+            break
+        fi
+    done
+    [ -n "$tool" ] || exit 0
+    # The process environment is NUL-separated; xargs passes each VAR=value as one
+    # argument to env, so values with spaces stay intact.
+    xargs -0 -a "$dir/environ" sh -c \
+        'user="$1" tool="$2"; shift 2; exec runuser -u "$user" -- env -i "$@" timeout 60 "$tool"' \
+        sh "$user" "$tool" </dev/null >/dev/null 2>&1 || true
+done
+
+exit 0

@@ -63,6 +63,8 @@ install -Dm755 packaging/arch/lintask %{buildroot}%{_bindir}/%{name}
 ln -s %{name} %{buildroot}%{_bindir}/wintaskmanager
 # Privileged helper for smartctl/dmidecode; the app creates the sudo rule for it.
 install -Dm755 scripts/lintask-smartctl %{buildroot}%{_libexecdir}/%{name}/lintask-smartctl
+# Shows the menu entry at once in running KDE Plasma sessions.
+install -Dm755 packaging/refresh-menus %{buildroot}%{_libexecdir}/%{name}/refresh-menus
 
 # Menu entry: same template as install.sh, only with the launcher from /usr/bin.
 install -d %{buildroot}%{_datadir}/applications
@@ -84,6 +86,7 @@ install -Dm644 packaging/debian/copyright %{buildroot}%{_datadir}/licenses/%{nam
 
 %post
 systemctl daemon-reload >/dev/null 2>&1 || :
+%{_libexecdir}/%{name}/refresh-menus >/dev/null 2>&1 || :
 if [ "$1" -eq 1 ]; then
     cat <<'MSG'
 Lintask: start it from the application menu or run  lintask  in a terminal.

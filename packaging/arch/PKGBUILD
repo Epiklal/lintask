@@ -57,6 +57,8 @@ package() {
     ln -s "$pkgname" "$pkgdir/usr/bin/wintaskmanager"
     # Privileged helper for smartctl/dmidecode; the app creates the sudo rule for it.
     install -Dm755 "$repo/scripts/lintask-smartctl" "$pkgdir/usr/lib/$pkgname/lintask-smartctl"
+    # Shows the menu entry at once in running KDE Plasma sessions.
+    install -Dm755 "$repo/packaging/refresh-menus" "$pkgdir/usr/lib/$pkgname/refresh-menus"
 
     # Menu entry: same template as install.sh, only with the launcher from /usr/bin.
     install -d "$pkgdir/usr/share/applications"
