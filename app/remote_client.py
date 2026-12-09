@@ -40,15 +40,6 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
-def fetch_snapshot(host: str, port: int, token: str, timeout: float) -> dict:
-    request = urllib.request.Request(
-        f"http://{host}:{port}/api/v1/snapshot",
-        headers={"Authorization": f"Bearer {token}"} if token else {},
-    )
-    with _OPENER.open(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
-
-
 def fetch_history(host: str, port: int, token: str, seconds: int, timeout: float = 10.0) -> dict:
     """The server's history, checked. Everything that goes wrong on the server's side
     arrives as a ValueError with a text for the user."""
@@ -98,21 +89,60 @@ class RemoteSnapshotWorker(QThread):
         self.token = token
         self.interval = interval
         self._running = True
+        self._conn_lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
 
     def stop(self) -> None:
+        """End the thread and wait for it. A QThread deleted while it still runs aborts
+        the whole program, so this never gives up waiting: shutting the socket down
+        wakes a read from a server that does not answer, and the connect is bounded
+        by its timeout."""
         self._running = False
-        self.wait(1000)
+        with self._conn_lock:
+            if self._conn is not None and self._conn.sock is not None:
+                try:
+                    self._conn.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        self.wait()
+
+    def _fetch(self, timeout: float) -> dict:
+        # http.client sends nothing through a proxy and follows no redirect, so the
+        # token reaches only the server the user entered.
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            conn.connect()
+            with self._conn_lock:
+                if not self._running:
+                    raise OSError("stopped")
+                self._conn = conn
+            conn.request("GET", "/api/v1/snapshot", headers=(
+                {"Authorization": f"Bearer {self.token}"} if self.token else {}))
+            response = conn.getresponse()
+            data = response.read()
+            if response.status != 200:
+                raise urllib.error.HTTPError(
+                    f"http://{self.host}:{self.port}/api/v1/snapshot", response.status,
+                    response.reason, response.headers, io.BytesIO(data),
+                )
+            return json.loads(data.decode("utf-8"))
+        finally:
+            with self._conn_lock:
+                self._conn = None
+            conn.close()
 
     def run(self) -> None:
         while self._running:
             try:
-                payload = fetch_snapshot(self.host, self.port, self.token,
-                                         timeout=min(2.0, self.interval + 1.0))
+                payload = self._fetch(timeout=min(2.0, self.interval + 1.0))
+                if not self._running:
+                    return
                 self.snapshotReady.emit(payload)
-            except urllib.error.HTTPError as exc:
-                self.connectionError.emit(_http_error_text(exc))
-            except (OSError, urllib.error.URLError, ValueError) as exc:
-                self.connectionError.emit(str(exc))
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                if not self._running:
+                    return
+                self.connectionError.emit(_http_error_text(exc)
+                                          if isinstance(exc, urllib.error.HTTPError) else str(exc))
             deadline = time.monotonic() + self.interval
             while self._running and time.monotonic() < deadline:
                 time.sleep(0.05)
