@@ -97,7 +97,11 @@ def _pcie_link_info(current_speed: str, current_width: str,
 
     def parse_speed(value: str) -> float | None:
         match = speed_re.search(value)
-        return float(match.group(1)) if match else None
+        if match:
+            return float(match.group(1))
+        # nvidia-smi gives the generation number ("4") instead of the speed.
+        generation = value.strip()
+        return _PCIE_GENERATION_SPEEDS.get(int(generation)) if generation.isdigit() else None
 
     def parse_width(value: str) -> int | None:
         match = re.search(r"\d+", value)
@@ -124,17 +128,15 @@ def _pcie_link_info(current_speed: str, current_width: str,
     }
 
 
+_PCIE_GENERATION_SPEEDS = {1: 2.5, 2: 5.0, 3: 8.0, 4: 16.0, 5: 32.0, 6: 64.0}
+
+
 def _pcie_generation(speed_gt_s: float | None) -> str | None:
-    generations = {2.5: "1", 5.0: "2", 8.0: "3", 16.0: "4", 32.0: "5", 64.0: "6"}
+    generations = {speed: str(gen) for gen, speed in _PCIE_GENERATION_SPEEDS.items()}
     if speed_gt_s is None:
         return None
     closest = min(generations, key=lambda speed: abs(speed - speed_gt_s))
     return f"Gen {generations[closest]}"
-
-
-def _nvidia_rate_mb_s(value: str) -> float | None:
-    match = re.search(r"([0-9]+(?:\.[0-9]+)?)", value)
-    return float(match.group(1)) if match else None
 
 
 # These names key the chart history, in the snapshot too: English, translated for display.
@@ -651,10 +653,11 @@ def list_gpus(drm_base: str = "/sys/class/drm") -> list[dict]:
     return nvidia_gpus + cards
 
 
-# Fields of the per-round nvidia-smi query; older drivers lack the PCIe ones.
+# Fields of the per-round nvidia-smi query; older drivers lack the PCIe ones. The PCIe
+# throughput is not a query field: it comes from dmon (rxpci/txpci).
 _NVIDIA_FIELDS = ("name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,"
                   "pcie.link.gen.current,pcie.link.width.current,pcie.link.gen.max,"
-                  "pcie.link.width.max,pcie.tx_util,pcie.rx_util")
+                  "pcie.link.width.max")
 _NVIDIA_LEGACY_FIELDS = "name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw"
 # nvidia-smi dmon watches at most 16 GPUs per call.
 _NVIDIA_DMON_MAX_GPUS = 16
@@ -662,7 +665,7 @@ _NVIDIA_DMON_MAX_GPUS = 16
 
 def _parse_nvidia_row(fields: list[str]) -> dict:
     """One GPU's row of _NVIDIA_FIELDS or _NVIDIA_LEGACY_FIELDS (without engines)."""
-    if len(fields) not in (6, 12):
+    if len(fields) not in (6, 10):
         raise ValueError(f"unexpected nvidia-smi row: {fields}")
     name, util, mem_used, mem_total, temp, power = fields[:6]
     result = {
@@ -673,34 +676,54 @@ def _parse_nvidia_row(fields: list[str]) -> dict:
         "temp_c": _nvidia_float(temp),
         "power_w": _nvidia_float(power),
     }
-    if len(fields) == 12:
-        pcie_gen, pcie_width, max_gen, max_width, tx_util, rx_util = fields[6:]
-        result["pcie"] = _pcie_link_info(pcie_gen, pcie_width, max_gen, max_width) | {
-            "tx_mb_s": _nvidia_rate_mb_s(tx_util),
-            "rx_mb_s": _nvidia_rate_mb_s(rx_util),
-        }
+    if len(fields) == 10:
+        result["pcie"] = _pcie_link_info(*fields[6:])
     else:
         # Keep older NVIDIA drivers usable when PCIe query fields are absent.
         result |= {"pcie": {}, "gtt_used_mb": None, "gtt_total_mb": None}
     return result
 
 
-def _parse_nvidia_dmon(out: str) -> dict[int, dict[str, float]]:
-    """Engine load per nvidia-smi index from `dmon -s u` output."""
-    engines = {}
+# dmon columns (-s ut) -> engine names; ofa (optical flow) has no graph of its own.
+_NVIDIA_DMON_ENGINES = {"sm": "3D", "mem": "Memory Controller", "enc": "Video Encode",
+                        "dec": "Video Decode", "jpg": "JPEG"}
+_NVIDIA_DMON_PCIE = {"rxpci": "rx_mb_s", "txpci": "tx_mb_s"}
+
+
+def _parse_nvidia_dmon(out: str) -> dict[int, dict]:
+    """Per nvidia-smi index from `dmon -s ut` output: {"engines": {...}, "pcie": {rx/tx MB/s}}.
+    Columns are found by the header, since older drivers print fewer of them."""
+    columns = ["gpu", "sm", "mem", "enc", "dec"]
+    samples = {}
     for line in out.splitlines():
-        if not line or line.startswith("#"):
+        if line.startswith("#"):
+            names = line.lstrip("#").split()
+            if names and names[0] == "gpu":
+                columns = names
             continue
         parts = line.split()
-        if len(parts) < 5 or not parts[0].isdigit():
+        if len(parts) < 2 or not parts[0].isdigit():
             continue
-        try:
-            sm, mem, enc, dec = (float(part) for part in parts[1:5])
-        except ValueError:  # "-" for a GPU that cannot report it
-            continue
-        engines[int(parts[0])] = {"3D": sm, "Memory Controller": mem,
-                                  "Video Encode": enc, "Video Decode": dec}
-    return engines
+        engines, pcie = {}, {}
+        for name, part in zip(columns[1:], parts[1:]):
+            try:
+                value = float(part)
+            except ValueError:  # "-" for what this GPU cannot report
+                continue
+            if name in _NVIDIA_DMON_ENGINES:
+                engines[_NVIDIA_DMON_ENGINES[name]] = value
+            elif name in _NVIDIA_DMON_PCIE:
+                pcie[_NVIDIA_DMON_PCIE[name]] = value
+        samples[int(parts[0])] = {"engines": engines, "pcie": pcie}
+    return samples
+
+
+def _with_nvidia_dmon(result: dict, sample: dict | None) -> dict:
+    """result with the engine loads and PCIe throughput of one dmon sample."""
+    sample = sample or {}
+    result["engines"] = sample.get("engines", {})
+    result["pcie"] = dict(result.get("pcie") or {}) | sample.get("pcie", {})
+    return result
 
 
 def _nvidia_query_all() -> dict[int, dict] | None:
@@ -725,8 +748,8 @@ def _nvidia_query_all() -> dict[int, dict] | None:
     return None
 
 
-def _nvidia_engines_all(indices: list[int]) -> dict[int, dict[str, float]] | None:
-    """Engine load of the given NVIDIA GPUs; one dmon call per 16 GPUs, which run
+def _nvidia_engines_all(indices: list[int]) -> dict[int, dict] | None:
+    """dmon sample (_parse_nvidia_dmon) of the given NVIDIA GPUs; one dmon call per 16 GPUs, which run
     side by side since each one samples for about a second."""
     if not _NVIDIA_SMI or not indices:
         return None
@@ -736,7 +759,7 @@ def _nvidia_engines_all(indices: list[int]) -> dict[int, dict[str, float]] | Non
     for chunk in chunks:
         try:
             processes.append(subprocess.Popen(
-                [_NVIDIA_SMI, "dmon", "-c", "1", "-s", "u",
+                [_NVIDIA_SMI, "dmon", "-c", "1", "-s", "ut",
                  "-i", ",".join(str(index) for index in chunk)],
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             ))
@@ -977,10 +1000,10 @@ class GpuSystemMonitor:
         if self._nvidia:
             stats = (nvidia_stats or {}).get(self._nvidia_index)
             if stats is not None:
-                result = dict(stats)
-                result["engines"] = (nvidia_engines.get(self._nvidia_index, {})
-                                     if nvidia_engines is not None
-                                     else self._poll_nvidia_engines())
+                result = _with_nvidia_dmon(dict(stats),
+                                           nvidia_engines.get(self._nvidia_index)
+                                           if nvidia_engines is not None
+                                           else self._poll_nvidia_dmon())
             else:
                 result = self._poll_nvidia()
         elif self._card_path:
@@ -1050,14 +1073,13 @@ class GpuSystemMonitor:
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError,
                     IndexError, ValueError):
                 continue
-            result["engines"] = self._poll_nvidia_engines()
-            return result
+            return _with_nvidia_dmon(result, self._poll_nvidia_dmon())
         return None
 
-    def _poll_nvidia_engines(self) -> dict[str, float]:
+    def _poll_nvidia_dmon(self) -> dict:
         try:
             out = subprocess.check_output(
-                self._nvidia_command("dmon", "-c", "1", "-s", "u"),
+                self._nvidia_command("dmon", "-c", "1", "-s", "ut"),
                 text=True, timeout=2, stderr=subprocess.DEVNULL,
             )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):

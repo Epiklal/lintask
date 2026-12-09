@@ -409,7 +409,7 @@ class TestIntelArc(unittest.TestCase):
 
 def nvidia_query_row(index):
     return (f"{index}, RTX {index}, {index}, 1024, 24576, 50, 100.5, "
-            "4, 16, 4, 16, 0, 0")
+            "4, 16, 4, 16")
 
 
 class FakeDmon:
