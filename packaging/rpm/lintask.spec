@@ -31,6 +31,7 @@ Recommends:     sudo
 Suggests:       sysbench
 Suggests:       fio
 Suggests:       glmark2
+Suggests:       vkmark
 Suggests:       docker
 
 %description

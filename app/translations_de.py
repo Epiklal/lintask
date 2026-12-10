@@ -292,6 +292,7 @@ GERMAN = {
     "Could not read the GPU result": "GPU-Ergebnis konnte nicht gelesen werden",
     "Score {score}": "Punktzahl {score}",
     "glmark2 offscreen, Refract scene": "glmark2 Offscreen, Szene Refract",
+    "vkmark headless (Vulkan), all scenes": "vkmark ohne Anzeige (Vulkan), alle Szenen",
     "No mounted disk target selected": "Kein eingebundenes Datenträger-Ziel ausgewählt",
     "{test} Read": "{test} Lesen",
     "{test} Write": "{test} Schreiben",
