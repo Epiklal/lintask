@@ -488,4 +488,14 @@ GERMAN = {
     "Could not change the autostart entry": "Der Autostart-Eintrag konnte nicht geändert werden",
     "Could not change the autostart entry: {error}":
         "Der Autostart-Eintrag konnte nicht geändert werden: {error}",
+    "RAM speed: {speed} MT/s": "RAM-Geschwindigkeit: {speed} MT/s",
+    "Per process only TCP connections can be measured (not e.g. QUIC/UDP), and only "
+    "for your own processes. The value on top is the exact total of all network "
+    "adapters.":
+        "Pro Prozess lassen sich nur TCP-Verbindungen messen (nicht z. B. QUIC/UDP), und nur "
+        "für deine eigenen Prozesse. Der Wert oben ist die genaue Summe aller Netzwerkadapter.",
+    "Read and written per second. Only readable for your own processes. The value on "
+    "top is how busy the busiest disk is.":
+        "Gelesen und geschrieben pro Sekunde. Nur für deine eigenen Prozesse lesbar. Der Wert "
+        "oben zeigt, wie ausgelastet der am stärksten genutzte Datenträger ist.",
 }

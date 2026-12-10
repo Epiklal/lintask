@@ -722,6 +722,11 @@ class PerformancePage(QWidget):
         if settings is not None:
             self._set_cpu_graph(settings.cpu_graph, save=False)
 
+    @property
+    def ram_speed_mhz(self) -> int | None:
+        """This PC's configured RAM speed in MT/s, read once at start."""
+        return self._ram_speed_mhz
+
     def _on_core_toggle(self, checked: bool) -> None:
         self._set_cpu_graph("cores" if checked else "overall")
 

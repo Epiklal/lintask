@@ -3,8 +3,10 @@ row borders via a visible (numbered) vertical header felt fiddly for tables full
 constantly refreshing data, so all rows are resized together instead."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QTableView, QTableWidget
+from contextlib import contextmanager
+
+from PySide6.QtCore import QModelIndex, Qt
+from PySide6.QtWidgets import QAbstractItemView, QTableView, QTableWidget
 
 from widgets.row_hover import enable_row_hover
 
@@ -33,6 +35,46 @@ class ResizableRowsMixin:
         row_count = model.rowCount() if model is not None else self.rowCount()
         for row in range(row_count):
             self.setRowHeight(row, height)
+
+    @contextmanager
+    def keep_scroll_position(self):
+        """Refresh the rows and restore the selection without the view jumping along to
+        the selected row: Qt scrolls to the current row whenever it is set again."""
+        vertical, horizontal = self.verticalScrollBar(), self.horizontalScrollBar()
+        positions = vertical.value(), horizontal.value()
+        auto_scroll = self.hasAutoScroll()
+        self.setAutoScroll(False)
+        try:
+            yield
+        finally:
+            self.setAutoScroll(auto_scroll)
+            vertical.setValue(positions[0])
+            horizontal.setValue(positions[1])
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        # A click on the selected row or on the empty area below the rows deselects.
+        selection = self.selectionModel()
+        if (event.button() == Qt.LeftButton and not event.modifiers()
+                and selection is not None
+                and self.selectionMode() != QAbstractItemView.NoSelection):
+            index = self.indexAt(event.position().toPoint())
+            if not index.isValid() or selection.isRowSelected(index.row(), index.parent()):
+                self.clearSelection()
+                self.setCurrentIndex(QModelIndex())
+                if index.isValid():
+                    # Still a click (e.g. to fold a process group), just no selection.
+                    self.clicked.emit(index)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        if event.key() == Qt.Key_Escape and self.selectionModel() is not None \
+                and self.selectionModel().hasSelection():
+            self.clearSelection()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def wheelEvent(self, event) -> None:
         if event.modifiers() & Qt.ControlModifier:

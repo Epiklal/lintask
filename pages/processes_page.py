@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import getpass
 import os
+import re
 import shlex
+import time
 from dataclasses import dataclass, field
 
 import psutil
@@ -44,17 +46,28 @@ from widgets.row_hover import RowHoverDelegate
 from widgets.table_menu import add_copy_actions, selected_rows
 
 # Column order follows the Windows 10 "Processes" tab; PID/User/Threads come last.
-COLUMNS = [N_("Name"), N_("Status"), N_("CPU"), N_("RAM"), N_("Swap"), N_("GPU"), N_("GPU memory"),
-           N_("PID"), N_("User"), N_("Threads")]
+COLUMNS = [N_("Name"), N_("Status"), N_("CPU"), N_("RAM"), N_("Swap"), N_("Disk"), N_("Network"),
+           N_("GPU"), N_("GPU memory"), N_("PID"), N_("User"), N_("Threads")]
+(_NAME, _STATUS, _CPU, _RAM, _SWAP, _DISK, _NETWORK, _GPU, _VRAM, _PID, _USER,
+ _THREADS) = range(len(COLUMNS))
 _COLUMN_WIDTHS_KEY = "processes_win10"
-_DEFAULT_COLUMN_WIDTHS = [280, 90, 75, 115, 90, 75, 110, 70, 110, 70]
-_NUMERIC_COLUMNS = {2, 3, 4, 5, 6, 7, 9}
+_DEFAULT_COLUMN_WIDTHS = [280, 90, 75, 115, 90, 100, 110, 75, 110, 70, 110, 70]
+# Saved widths from before the Disk and Network columns: those get their defaults.
+_OLD_COLUMN_COUNT = 10
+_NUMERIC_COLUMNS = {_CPU, _RAM, _SWAP, _DISK, _NETWORK, _GPU, _VRAM, _PID, _THREADS}
 # Windows 10 highlights cells of resource-hungry processes with a yellow heat map.
-_HEATMAP_COLUMNS = {2: 100.0, 3: 4096.0, 4: 4096.0, 5: 100.0, 6: 4096.0}
+_HEATMAP_COLUMNS = {_CPU: 100.0, _RAM: 4096.0, _SWAP: 4096.0, _DISK: 100.0, _NETWORK: 100.0,
+                    _GPU: 100.0, _VRAM: 4096.0}
 # Heat map colours (idle -> very busy) come from the colour scheme, see app.themes.
 _HEAT_RATIOS = (0.0, 0.3, 0.6, 1.0)
 _DEFAULT_HEAT = ["#fff4c4", "#ffe8a6", "#ffd27a", "#ffa04a"]  # Windows 10 yellow
 _STATUS_LABELS = {"stopped": N_("Stopped"), "zombie": N_("Zombie"), "dead": N_("Ended")}
+
+_NETWORK_HINT = N_("Per process only TCP connections can be measured (not e.g. QUIC/UDP), and only "
+                   "for your own processes. The value on top is the exact total of all network "
+                   "adapters.")
+_DISK_HINT = N_("Read and written per second. Only readable for your own processes. The value on "
+                "top is how busy the busiest disk is.")
 
 _REMOTE_ACTION_HINT = N_("In remote mode this list shows the server's data. Actions would run on this PC and are therefore locked.")
 
@@ -64,6 +77,7 @@ _NOTICEABLE_BYTES = 16 * MIB
 TOTAL_ROLE = Qt.UserRole + 1
 INDENT_ROLE = Qt.UserRole + 2
 EXPANDED_ROLE = Qt.UserRole + 3
+NOTE_ROLE = Qt.UserRole + 4  # small extra text in the header's top line (RAM speed)
 
 _INDENT_STEP = 16
 _ARROW_SLOT = 16
@@ -75,6 +89,64 @@ def _format_percent(value: float) -> str:
 
 def _format_mb(value: float) -> str:
     return f"{format_decimal(value)} MB"
+
+
+def _format_rate(value: float, unit: str) -> str:
+    if value < 0.05:
+        return f"0 {unit}"
+    return f"{value:.0f} {unit}" if value >= 100 else f"{format_decimal(value)} {unit}"
+
+
+def _optional(value: float | None, unit: str) -> str:
+    return "–" if value is None else _format_rate(value, unit)
+
+
+# Whole disks in /sys/block; partitions, loop devices etc. would count the same I/O twice.
+_VIRTUAL_DISK_RE = re.compile(r"^(loop|ram|zram|sr\d*|dm-|md)")
+
+
+class SystemIoSampler:
+    """System-wide disk and network load for the column headers, like Windows 10's
+    "3% Disk" and "0% Network": how busy the busiest disk was and what all network
+    adapters moved since the last call."""
+
+    def __init__(self):
+        self._previous: tuple[float, dict[str, int], int] | None = None
+
+    def poll(self) -> tuple[float | None, float | None]:
+        """(busiest disk in %, network in Mbit/s); None on the first call."""
+        now = time.monotonic()
+        busy = self._disk_busy_ms()
+        net = self._network_bytes()
+        previous, self._previous = self._previous, (now, busy, net)
+        if previous is None or now <= previous[0]:
+            return None, None
+        elapsed = now - previous[0]
+        disk = max((max(0, value - previous[1].get(name, value)) for name, value in busy.items()),
+                   default=None)
+        disk_percent = None if disk is None else min(100.0, disk / (elapsed * 1000) * 100)
+        net_mbit = max(0, net - previous[2]) * 8 / elapsed / 1_000_000
+        return disk_percent, net_mbit
+
+    @staticmethod
+    def _disk_busy_ms() -> dict[str, int]:
+        try:
+            disks = set(os.listdir("/sys/block"))
+            counters = psutil.disk_io_counters(perdisk=True) or {}
+        except (OSError, RuntimeError):
+            return {}
+        return {name: getattr(value, "busy_time", 0) for name, value in counters.items()
+                if name in disks and not _VIRTUAL_DISK_RE.match(name)}
+
+    @staticmethod
+    def _network_bytes() -> int:
+        try:
+            counters = psutil.net_io_counters(pernic=True) or {}
+        except (OSError, RuntimeError):
+            return 0
+        # Virtual adapters (bridges, Docker, VPN tunnels) carry traffic a real one also does.
+        return sum(value.bytes_sent + value.bytes_recv for name, value in counters.items()
+                   if not os.path.exists(f"/sys/devices/virtual/net/{name}"))
 
 
 def _process_count(count: int) -> str:
@@ -157,6 +229,7 @@ class ProcessTableModel(QAbstractTableModel):
         self._current_user = getpass.getuser()
         self._cpu_count = psutil.cpu_count(logical=True) or 1
         self._totals: dict[int, str] = {}
+        self._ram_speed_mhz: int | None = None
         self._win11 = False
         self._heat = _DEFAULT_HEAT
         self._group_color = QColor("#1c3b8c")
@@ -171,9 +244,11 @@ class ProcessTableModel(QAbstractTableModel):
         if self._rows:
             self.dataChanged.emit(self.index(0, 0),
                                   self.index(len(self._rows) - 1, len(COLUMNS) - 1))
-        if self._rows:
-            self.dataChanged.emit(self.index(0, 0),
-                                  self.index(len(self._rows) - 1, len(COLUMNS) - 1))
+
+    def set_ram_speed(self, mhz: int | None) -> None:
+        if mhz != self._ram_speed_mhz:
+            self._ram_speed_mhz = mhz
+            self.headerDataChanged.emit(Qt.Horizontal, _RAM, _RAM)
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return len(self._rows)
@@ -188,6 +263,15 @@ class ProcessTableModel(QAbstractTableModel):
             return tr(COLUMNS[section])
         if role == TOTAL_ROLE:
             return self._totals.get(section)
+        if role == NOTE_ROLE and section == _RAM and self._ram_speed_mhz:
+            return f"{self._ram_speed_mhz} MT/s"
+        if role == Qt.ToolTipRole:
+            if section == _RAM and self._ram_speed_mhz:
+                return tr("RAM speed: {speed} MT/s", speed=self._ram_speed_mhz)
+            if section == _DISK:
+                return tr(_DISK_HINT)
+            if section == _NETWORK:
+                return tr(_NETWORK_HINT)
         return None
 
     def data(self, index: QModelIndex, role=Qt.DisplayRole):
@@ -221,8 +305,9 @@ class ProcessTableModel(QAbstractTableModel):
 
         if role == Qt.BackgroundRole and col in _HEATMAP_COLUMNS:
             value = {
-                2: row.cpu_percent, 3: row.memory_mb, 4: row.swap_mb,
-                5: row.gpu_percent, 6: row.gpu_vram_mb,
+                _CPU: row.cpu_percent, _RAM: row.memory_mb, _SWAP: row.swap_mb,
+                _DISK: row.disk_mb_s, _NETWORK: row.net_mbit_s,
+                _GPU: row.gpu_percent, _VRAM: row.gpu_vram_mb,
             }[col]
             ratio = 0.0 if value is None else min(value / _HEATMAP_COLUMNS[col], 1.0)
             return _heat_color(ratio, self._heat)
@@ -234,25 +319,29 @@ class ProcessTableModel(QAbstractTableModel):
             return horizontal | Qt.AlignVCenter
         if role != Qt.DisplayRole:
             return None
-        if col == 0:
+        if col == _NAME:
             return f"{row.name} ({entry.count})" if entry.is_group else row.name
-        if col == 1:
+        if col == _STATUS:
             return "" if entry.is_group else tr(_STATUS_LABELS.get(row.status, ""))
-        if col == 2:
+        if col == _CPU:
             return _format_percent(row.cpu_percent)
-        if col == 3:
+        if col == _RAM:
             return _format_mb(row.memory_mb)
-        if col == 4:
+        if col == _SWAP:
             return _format_mb(row.swap_mb) if row.swap_mb is not None else "–"
-        if col == 5:
+        if col == _DISK:
+            return _optional(row.disk_mb_s, "MB/s")
+        if col == _NETWORK:
+            return _optional(row.net_mbit_s, "Mbit/s")
+        if col == _GPU:
             return _format_percent(row.gpu_percent) if row.gpu_percent is not None else "–"
-        if col == 6:
+        if col == _VRAM:
             return _format_mb(row.gpu_vram_mb) if row.gpu_vram_mb is not None else "–"
-        if col == 7:
+        if col == _PID:
             return "" if entry.is_group else row.pid
-        if col == 8:
+        if col == _USER:
             return row.username
-        if col == 9:
+        if col == _THREADS:
             return row.num_threads
         return None
 
@@ -285,33 +374,46 @@ class ProcessTableModel(QAbstractTableModel):
         return True
 
     def set_rows(self, rows: list[ProcessRow], memory_percent: float | None = None,
-                 swap_percent: float | None = None) -> None:
+                 swap_percent: float | None = None, disk_percent: float | None = None,
+                 net_mbit_s: float | None = None) -> None:
         self._process_rows = rows
-        self._update_totals(rows, memory_percent, swap_percent)
+        self._update_totals(rows, memory_percent, swap_percent, disk_percent, net_mbit_s)
         self._rebuild_rows()
 
     def _update_totals(self, rows: list[ProcessRow], memory_percent: float | None,
-                       swap_percent: float | None) -> None:
+                       swap_percent: float | None, disk_percent: float | None = None,
+                       net_mbit_s: float | None = None) -> None:
         """Overall usage printed above the column names, like Windows 10's "7% / CPU"."""
         cpu = min(100.0, sum(row.cpu_percent for row in rows) / self._cpu_count)
         memory_mb = sum(row.memory_mb for row in rows)
         swap_values = [row.swap_mb for row in rows if row.swap_mb is not None]
         gpu_values = [row.gpu_percent for row in rows if row.gpu_percent is not None]
         vram_values = [row.gpu_vram_mb for row in rows if row.gpu_vram_mb is not None]
+        disk_values = [row.disk_mb_s for row in rows if row.disk_mb_s is not None]
+        net_values = [row.net_mbit_s for row in rows if row.net_mbit_s is not None]
         self._totals = {
-            2: f"{cpu:.0f}%",
-            3: (f"{memory_percent:.0f}%" if memory_percent is not None
-                else f"{format_decimal(memory_mb / 1024)} GB"),
+            _CPU: f"{cpu:.0f}%",
+            _RAM: (f"{memory_percent:.0f}%" if memory_percent is not None
+                   else f"{format_decimal(memory_mb / 1024)} GB"),
         }
         if swap_percent is not None:
-            self._totals[4] = f"{swap_percent:.0f}%"
+            self._totals[_SWAP] = f"{swap_percent:.0f}%"
         elif swap_values:
-            self._totals[4] = f"{format_decimal(sum(swap_values) / 1024)} GB"
+            self._totals[_SWAP] = f"{format_decimal(sum(swap_values) / 1024)} GB"
+        # Without the system-wide values (remote mode) the processes' sum stands in.
+        if disk_percent is not None:
+            self._totals[_DISK] = f"{disk_percent:.0f}%"
+        elif disk_values:
+            self._totals[_DISK] = _format_rate(sum(disk_values), "MB/s")
+        if net_mbit_s is not None:
+            self._totals[_NETWORK] = _format_rate(net_mbit_s, "Mbit/s")
+        elif net_values:
+            self._totals[_NETWORK] = _format_rate(sum(net_values), "Mbit/s")
         if gpu_values:
-            self._totals[5] = f"{min(100.0, sum(gpu_values)):.0f}%"
+            self._totals[_GPU] = f"{min(100.0, sum(gpu_values)):.0f}%"
         if vram_values:
-            self._totals[6] = f"{format_decimal(sum(vram_values) / 1024)} GB"
-        self.headerDataChanged.emit(Qt.Horizontal, 2, 6)
+            self._totals[_VRAM] = f"{format_decimal(sum(vram_values) / 1024)} GB"
+        self.headerDataChanged.emit(Qt.Horizontal, _CPU, _VRAM)
 
     def set_filter(self, value: str) -> None:
         self._filter = value.casefold()
@@ -325,16 +427,18 @@ class ProcessTableModel(QAbstractTableModel):
     def _rebuild_rows(self) -> None:
         rows = [row for row in self._process_rows if self._filter in row.name.casefold()]
         key_functions = {
-            0: lambda row: row.name.casefold(), 1: lambda row: row.status.casefold(),
-            2: lambda row: row.cpu_percent, 3: lambda row: row.memory_mb,
-            4: lambda row: row.swap_mb if row.swap_mb is not None else -1,
-            5: lambda row: row.gpu_percent if row.gpu_percent is not None else -1,
-            6: lambda row: row.gpu_vram_mb if row.gpu_vram_mb is not None else -1,
-            7: lambda row: row.pid, 8: lambda row: row.username.casefold(),
-            9: lambda row: row.num_threads,
+            _NAME: lambda row: row.name.casefold(), _STATUS: lambda row: row.status.casefold(),
+            _CPU: lambda row: row.cpu_percent, _RAM: lambda row: row.memory_mb,
+            _SWAP: lambda row: row.swap_mb if row.swap_mb is not None else -1,
+            _DISK: lambda row: row.disk_mb_s if row.disk_mb_s is not None else -1,
+            _NETWORK: lambda row: row.net_mbit_s if row.net_mbit_s is not None else -1,
+            _GPU: lambda row: row.gpu_percent if row.gpu_percent is not None else -1,
+            _VRAM: lambda row: row.gpu_vram_mb if row.gpu_vram_mb is not None else -1,
+            _PID: lambda row: row.pid, _USER: lambda row: row.username.casefold(),
+            _THREADS: lambda row: row.num_threads,
         }
         rows.sort(key=key_functions[self._sort_column], reverse=self._sort_order == Qt.DescendingOrder)
-        if self._sort_column == 0:
+        if self._sort_column == _NAME:
             apps = [row for row in rows if row.username == self._current_user]
             background = [row for row in rows if row.username != self._current_user]
             display_rows = []
@@ -369,12 +473,13 @@ class ProcessTableModel(QAbstractTableModel):
             if group_key not in self._collapsed_groups:
                 target.extend(ProcessListEntry(process=row, indent=2) for row in matching_rows)
 
-
     @staticmethod
     def _sum_rows(rows: list[ProcessRow]) -> ProcessRow:
         swap = [row.swap_mb for row in rows if row.swap_mb is not None]
         gpu = [row.gpu_percent for row in rows if row.gpu_percent is not None]
         vram = [row.gpu_vram_mb for row in rows if row.gpu_vram_mb is not None]
+        disk = [row.disk_mb_s for row in rows if row.disk_mb_s is not None]
+        net = [row.net_mbit_s for row in rows if row.net_mbit_s is not None]
         return ProcessRow(
             pid=rows[0].pid, name=rows[0].name, username=rows[0].username, status="",
             cpu_percent=sum(row.cpu_percent for row in rows),
@@ -383,6 +488,8 @@ class ProcessTableModel(QAbstractTableModel):
             gpu_percent=sum(gpu) if gpu else None,
             gpu_vram_mb=sum(vram) if vram else None,
             swap_mb=sum(swap) if swap else None,
+            disk_mb_s=sum(disk) if disk else None,
+            net_mbit_s=sum(net) if net else None,
         )
 
 
@@ -478,6 +585,13 @@ class Win10HeaderView(QHeaderView):
             painter.setFont(total_font)
             painter.setPen(self._total)
             painter.drawText(text_rect.adjusted(0, 4, 0, 0), align | Qt.AlignTop, total)
+        note = model.headerData(logical_index, Qt.Horizontal, NOTE_ROLE)
+        if note:
+            # On the other side of the top line than the total (e.g. the RAM speed).
+            note_align = Qt.AlignLeft if align == Qt.AlignRight else Qt.AlignRight
+            painter.setFont(_scaled_font(base_font, 0.9))
+            painter.setPen(self._text)
+            painter.drawText(text_rect.adjusted(0, 7, 0, 0), note_align | Qt.AlignTop, note)
 
         if self.isSortIndicatorShown() and self.sortIndicatorSection() == logical_index:
             painter.setRenderHint(QPainter.Antialiasing)
@@ -521,6 +635,16 @@ class ProcessTableView(ResizableRowsTableView):
         if paths:
             self.filesDropped.emit(paths)
             event.acceptProposedAction()
+
+
+_PROCESS_FIELDS = set(ProcessRow.__dataclass_fields__)
+
+
+def _remote_row(row: dict, extra: dict | None) -> ProcessRow:
+    """A server's process row plus the fields it sends apart for older clients; fields
+    this version doesn't know (from a newer server) are left out."""
+    values = {**row, **(extra or {})}
+    return ProcessRow(**{key: value for key, value in values.items() if key in _PROCESS_FIELDS})
 
 
 class ProcessesPage(QWidget):
@@ -575,6 +699,9 @@ class ProcessesPage(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.table.verticalHeader().setVisible(False)
         saved_widths = self.settings.column_widths(_COLUMN_WIDTHS_KEY)
+        if saved_widths and len(saved_widths) == _OLD_COLUMN_COUNT:
+            saved_widths = (list(saved_widths[:_DISK]) + _DEFAULT_COLUMN_WIDTHS[_DISK:_GPU]
+                            + list(saved_widths[_DISK:]))
         widths = saved_widths if saved_widths and len(saved_widths) == len(COLUMNS) else _DEFAULT_COLUMN_WIDTHS
         for col, width in enumerate(widths):
             self.table.setColumnWidth(col, width)
@@ -600,6 +727,8 @@ class ProcessesPage(QWidget):
         layout.addWidget(self.top_bar)
         layout.addWidget(self.table)
 
+        self._io_sampler = SystemIoSampler()
+        self._local_ram_speed: int | None = None
         self._interval = 1.0
         self.worker: ProcessWorker | None = None
         self._start_worker()
@@ -622,14 +751,17 @@ class ProcessesPage(QWidget):
         try:
             # Keep the current selection (by PID) across the periodic refresh.
             selected_pid = self._selected_pid()
-            memory_percent = swap_percent = None
+            memory_percent = swap_percent = disk_percent = net_mbit_s = None
             if not self._remote_enabled:
                 memory_percent = psutil.virtual_memory().percent
                 swap = psutil.swap_memory()
                 swap_percent = swap.percent if swap.total else None
-            self.model.set_rows(rows, memory_percent, swap_percent)
-            if selected_pid is not None:
-                self._reselect_pid(selected_pid)
+                disk_percent, net_mbit_s = self._io_sampler.poll()
+            # Refresh in place: the list must not scroll along to the selected process.
+            with self.table.keep_scroll_position():
+                self.model.set_rows(rows, memory_percent, swap_percent, disk_percent, net_mbit_s)
+                if selected_pid is not None:
+                    self._reselect_pid(selected_pid)
             thread_count = sum(r.num_threads for r in rows)
             self.statsChanged.emit(len(rows), thread_count)
         finally:
@@ -637,18 +769,27 @@ class ProcessesPage(QWidget):
             if self.worker is not None:
                 self.worker.mark_consumed()
 
-    def set_remote_rows(self, rows: list[dict] | None) -> None:
+    def set_local_ram_speed(self, mhz: int | None) -> None:
+        self._local_ram_speed = mhz
+        if not self._remote_enabled:
+            self.model.set_ram_speed(mhz)
+
+    def set_remote_rows(self, rows: list[dict] | None, extras: dict | None = None,
+                        ram_speed_mhz: int | None = None) -> None:
         if rows is None:
             if self._remote_enabled:
                 self._remote_enabled = False
                 self._on_selection_changed()
+                self.model.set_ram_speed(self._local_ram_speed)
                 self._start_worker()
             return
         if not self._remote_enabled:
             self._remote_enabled = True
             self._on_selection_changed()
             self._stop_worker()
-        self._on_rows_ready([ProcessRow(**row) for row in rows])
+        self.model.set_ram_speed(ram_speed_mhz)
+        extras = extras or {}
+        self._on_rows_ready([_remote_row(row, extras.get(str(row.get("pid")))) for row in rows])
 
     def _selected_pid(self) -> int | None:
         indexes = self.table.selectionModel().selectedRows()
@@ -659,8 +800,7 @@ class ProcessesPage(QWidget):
     def _reselect_pid(self, pid: int) -> None:
         for row in range(self.model.rowCount()):
             if self.model.pid_at(row) == pid:
-                source_index = self.model.index(row, 0)
-                self.table.selectRow(source_index.row())
+                self.table.selectRow(row)
                 break
 
     def _sort_by_column(self, column: int) -> None:
@@ -673,7 +813,7 @@ class ProcessesPage(QWidget):
         self.model.set_sort(column, order)
 
     def _on_table_clicked(self, index: QModelIndex) -> None:
-        if index.column() == 0 and self.model.toggle_group(index.row()):
+        if index.column() == _NAME and self.model.toggle_group(index.row()):
             self.table.clearSelection()
 
     def _on_selection_changed(self) -> None:

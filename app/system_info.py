@@ -2165,6 +2165,77 @@ class ProcessRow:
     gpu_percent: float | None = None  # None = no supported GPU monitoring backend found
     gpu_vram_mb: float | None = None
     swap_mb: float | None = None  # None = could not be read
+    disk_mb_s: float | None = None  # read + written, None = not allowed to read
+    net_mbit_s: float | None = None  # TCP traffic, None = not measurable
+
+
+# One TCP socket in "ss -tinpH" output: the socket line names the owning processes, the
+# indented line after it carries the byte counters.
+_SS_PID_RE = re.compile(r"pid=(\d+)")
+_SS_BYTES_RE = re.compile(r"\bbytes_(?:sent|received):(\d+)")
+
+
+def parse_ss_sockets(text: str) -> dict[tuple[str, str], tuple[int, int]]:
+    """(local, peer) address -> (pid, bytes sent + received) for every TCP socket that
+    "ss -tinpH" could match to a process (only the user's own ones without root)."""
+    sockets: dict[tuple[str, str], tuple[int, int]] = {}
+    key: tuple[str, str] | None = None
+    pid: int | None = None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            fields = line.split()
+            match = _SS_PID_RE.search(line)
+            key = (fields[3], fields[4]) if len(fields) >= 5 else None
+            pid = int(match.group(1)) if match else None
+            continue
+        if key is None or pid is None:
+            continue
+        sockets[key] = (pid, sum(int(value) for value in _SS_BYTES_RE.findall(line)))
+        key = pid = None
+    return sockets
+
+
+class ProcessNetworkSampler:
+    """Per-process network rate from the byte counters of the TCP sockets.
+
+    Linux keeps no per-process traffic counters, so this sums what each process's TCP
+    sockets moved since the last call. UDP (e.g. QUIC) carries no counters and is missed;
+    the column header shows the exact total of the network adapters instead."""
+
+    def __init__(self):
+        self._ss = shutil.which("ss")
+        self._previous: dict[tuple[str, str], tuple[int, int]] | None = None
+        self._previous_time = 0.0
+
+    def available(self) -> bool:
+        return self._ss is not None
+
+    def poll(self) -> dict[int, float]:
+        """pid -> Mbit/s since the last call; empty on the first call."""
+        if self._ss is None:
+            return {}
+        try:
+            text = subprocess.run(
+                [self._ss, "-tinpH"], capture_output=True, text=True, timeout=2,
+            ).stdout
+        except (subprocess.TimeoutExpired, OSError):
+            return {}
+        now = time.monotonic()
+        current = parse_ss_sockets(text)
+        previous, elapsed = self._previous, now - self._previous_time
+        self._previous, self._previous_time = current, now
+        if previous is None or elapsed <= 0:
+            return {}
+        moved: dict[int, int] = {}
+        for key, (pid, total) in current.items():
+            before = previous.get(key)
+            # A socket opened since the last call moved all its bytes in this interval.
+            delta = total - before[1] if before and before[0] == pid else total
+            if delta > 0:
+                moved[pid] = moved.get(pid, 0) + delta
+        return {pid: value * 8 / elapsed / 1_000_000 for pid, value in moved.items()}
 
 
 def _process_swap_mb(pid: int) -> float | None:
@@ -2195,6 +2266,9 @@ class ProcessWorker(StoppableWorker):
         self._consumed.set()
         self._procs: dict[int, psutil.Process] = {}
         self._gpu_monitor = GpuMonitor()
+        self._network = ProcessNetworkSampler()
+        # pid -> (bytes read + written, time) of the previous round, for the disk rate.
+        self._disk_bytes: dict[int, tuple[int, float]] = {}
         # uid -> name: psutil asks the user database again for every process and round.
         self._usernames: dict[int, str] = {}
 
@@ -2243,6 +2317,7 @@ class ProcessWorker(StoppableWorker):
 
         for pid in known_pids - current_pids:
             self._procs.pop(pid, None)
+            self._disk_bytes.pop(pid, None)
 
         for pid in current_pids - known_pids:
             try:
@@ -2255,6 +2330,8 @@ class ProcessWorker(StoppableWorker):
     def _collect_rows(self) -> list[ProcessRow]:
         gpu_usage = self._gpu_monitor.poll()
         has_gpu_backend = self._gpu_monitor.available()
+        network = self._network.poll()
+        has_network = self._network.available()
         rows: list[ProcessRow] = []
         for pid, proc in list(self._procs.items()):
             try:
@@ -2269,6 +2346,7 @@ class ProcessWorker(StoppableWorker):
                 self._procs.pop(pid, None)
                 continue
             swap = _process_swap_mb(pid)
+            disk = self._disk_rate(pid, proc)
             gpu_info = gpu_usage.get(pid)
             rows.append(
                 ProcessRow(
@@ -2282,9 +2360,27 @@ class ProcessWorker(StoppableWorker):
                     gpu_percent=(gpu_info or {}).get("gpu_percent", 0.0) if has_gpu_backend else None,
                     gpu_vram_mb=(gpu_info or {}).get("vram_mb", 0.0) if has_gpu_backend else None,
                     swap_mb=swap,
+                    disk_mb_s=disk,
+                    # Other users' sockets can't be matched to a process without root.
+                    net_mbit_s=network.get(pid, 0.0) if has_network and disk is not None else None,
                 )
             )
         return rows
+
+    def _disk_rate(self, pid: int, proc: psutil.Process) -> float | None:
+        """MB/s the process read from and wrote to storage since the last round; None
+        where the counters are not readable (other users' processes without root)."""
+        try:
+            counters = proc.io_counters()
+        except (psutil.Error, AttributeError, OSError):
+            return None
+        total = counters.read_bytes + counters.write_bytes
+        now = time.monotonic()
+        previous = self._disk_bytes.get(pid)
+        self._disk_bytes[pid] = (total, now)
+        if previous is None or now <= previous[1]:
+            return 0.0
+        return max(0, total - previous[0]) / (now - previous[1]) / (1024 * 1024)
 
 
 def _per_core_freqs_mhz() -> list[float]:

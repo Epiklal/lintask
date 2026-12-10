@@ -34,6 +34,8 @@ MAX_DISK_RUNS = 9
 _BENCHMARK_LABELS = {"cpu": N_("CPU"), "memory": N_("Memory"), "gpu": N_("GPU"), "disk": N_("Disk")}
 # Clients from before the language switch send no language and expect German.
 _LEGACY_CLIENT_LANGUAGE = "de"
+# Process fields that clients before them reject inside a process row.
+_NEWER_PROCESS_FIELDS = ("swap_mb", "disk_mb_s", "net_mbit_s")
 # Parallel clients share one collection instead of each starting their own.
 SNAPSHOT_CACHE_SECONDS = 0.25
 # Read instead of --token, because a command line is visible to every user in `ps`.
@@ -411,9 +413,13 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
     def full_snapshot() -> dict:
         process_worker._sync_process_table()
         processes = [asdict(row) for row in process_worker._collect_rows()]
-        # Older clients refuse a row with a field they don't know.
+        # Older clients refuse a row with a field they don't know, so newer fields travel
+        # separately, by PID.
+        process_extras = {}
         for row in processes:
-            del row["swap_mb"]
+            process_extras[str(row["pid"])] = {
+                key: row.pop(key) for key in _NEWER_PROCESS_FIELDS
+            }
         docker_rows, docker_error = docker_worker._collect_rows()
         gpus = poll_gpus(gpu_monitors)
         cpu_power = cpu_power_monitor.poll_watts()
@@ -438,6 +444,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
             "gpu": gpus[0],
             "gpus": gpus,
             "processes": processes,
+            "process_extras": process_extras,
             "sensors": list_hardware_sensors(),
             "ram_sensors": list_ram_sensors(),
             "services": service_worker._fetch(),
