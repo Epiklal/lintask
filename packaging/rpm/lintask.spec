@@ -5,7 +5,7 @@
 #     sudo zypper install ./dist/lintask-*.noarch.rpm   (openSUSE)
 # PySide6 and psutil come as system packages, so no venv is needed.
 
-%{!?pkg_version: %global pkg_version 1.3.4}
+%{!?pkg_version: %global pkg_version 1.3.5}
 
 Name:           lintask
 Version:        %{pkg_version}
@@ -130,6 +130,14 @@ fi
 %config(noreplace) %attr(600,root,root) %{_sysconfdir}/default/%{name}-server
 
 %changelog
+* Thu Dec 10 2026 Epiklal <https://github.com/Epiklal> - 1.3.5-1
+- Processes: the list no longer scrolls back to the selected process on every
+  refresh; a click on the selected row, on the empty area or Escape deselects.
+- Processes: new Disk and Network columns and the RAM speed in the RAM header.
+- Switching or stopping the remote server no longer crashes the app.
+- The GPU benchmark runs with vkmark on servers without a display and reports
+  a missing benchmark tool instead of failing.
+- KDE Plasma shows the menu entry right after installing.
 * Wed Dec 09 2026 Epiklal <https://github.com/Epiklal> - 1.3.4-1
 - NVIDIA cards show their PCIe link, PCIe receive and send rates and the JPEG
   engine load; before, an invalid nvidia-smi field hid all PCIe data.
