@@ -429,9 +429,15 @@ class TestMenuRefresh(ScriptTestCase):
     """packaging/refresh-menus rebuilds KDE's menu cache for each running Plasma session."""
 
     def setUp(self):
+        tools = {tool: shutil.which(tool) for tool in ("cat", "cut", "xargs", "sh")}
+        missing = [tool for tool, path in tools.items() if path is None]
+        if missing:
+            # Minimal containers (openSUSE: no findutils) lack some; the script then
+            # does nothing, as it does on such a system.
+            self.skipTest(f"not installed: {', '.join(missing)}")
         super().setUp()
-        for tool in ("cat", "cut", "xargs", "sh"):
-            os.symlink(shutil.which(tool), self.root / tool)
+        for tool, path in tools.items():
+            os.symlink(path, self.root / tool)
         write_executable(self.root / "stat", "#!/bin/sh\necho 1000\n")
         write_executable(self.root / "getent", "#!/bin/sh\necho 'anna:x:1000:1000::/home/anna:/bin/sh'\n")
         self.log = self.root / "runuser.log"
@@ -472,6 +478,8 @@ class TestMenuRefresh(ScriptTestCase):
         self.assertEqual(result.returncode, 0)
         self.assertFalse(self.log.exists())
 
+
+class TestMenuRefreshPackaging(unittest.TestCase):
     def test_every_package_installs_and_runs_it(self):
         for script, hook in (("build-deb.sh", "packaging/debian/postinst"),
                              ("packaging/rpm/lintask.spec", "packaging/rpm/lintask.spec"),
