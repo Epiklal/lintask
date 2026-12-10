@@ -5,8 +5,8 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtTest import QTest
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.i18n import set_language
@@ -247,15 +247,22 @@ class SelectionTest(unittest.TestCase):
         self.page.table.verticalScrollBar().setValue(0)
         row = row_of(self.page.model, "app001")
         self.page.table.selectRow(row)
-        rect = self.page.table.visualRect(self.page.model.index(row, 2))
-        QTest.mouseClick(self.page.table.viewport(), Qt.LeftButton, Qt.NoModifier, rect.center())
+        # Real events instead of QtTest, which distributions' PySide6 packages leave out.
+        viewport = self.page.table.viewport()
+        point = QPointF(self.page.table.visualRect(self.page.model.index(row, 2)).center())
+        for kind in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+            QApplication.sendEvent(viewport, QMouseEvent(
+                kind, point, viewport.mapToGlobal(point), Qt.LeftButton,
+                Qt.LeftButton if kind == QEvent.MouseButtonPress else Qt.NoButton,
+                Qt.NoModifier))
         self.assertIsNone(self.page._selected_pid())
         self.assertFalse(self.page.end_task_btn.isEnabled())
 
     def test_escape_deselects(self):
         self.fill()
         self.page.table.selectRow(row_of(self.page.model, "app001"))
-        QTest.keyClick(self.page.table, Qt.Key_Escape)
+        QApplication.sendEvent(self.page.table,
+                               QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
         self.assertIsNone(self.page._selected_pid())
 
 
