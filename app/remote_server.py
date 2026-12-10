@@ -97,6 +97,14 @@ def make_benchmark_runner(list_disks, worker_class):
             if kind == "disk" and disk_directory:
                 raise ValueError(tr("Target not allowed: {directory}", directory=disk_directory))
             disk_directory = allowed_dirs[0] if allowed_dirs else None
+        label = tr(_BENCHMARK_LABELS[kind])
+        # A missing tool is a result like on the local page, not an error: the client
+        # shows it in the test's row and goes on with the other tests.
+        missing_tool = getattr(worker_class, "missing_tool", None)
+        command = missing_tool(kind) if missing_tool else None
+        if command:
+            return {"label": label, "result": tr("Not available"),
+                    "details": tr("{command} is not installed on the server", command=command)}
         if not benchmark_lock.acquire(blocking=False):
             raise BenchmarkBusyError(tr("A benchmark is already running on the server"))
         try:
@@ -106,7 +114,7 @@ def make_benchmark_runner(list_disks, worker_class):
             result, details = getattr(worker, f"_run_{kind}")()
         finally:
             benchmark_lock.release()
-        response = {"label": tr(_BENCHMARK_LABELS[kind]), "result": result, "details": details}
+        response = {"label": label, "result": result, "details": details}
         # The single tests of the disk benchmark; older clients only show the summary.
         rows = getattr(worker, "disk_rows", None)
         if kind == "disk" and rows:

@@ -134,13 +134,19 @@ class BenchmarkWorker(StoppableWorker):
         # resultReady: (area, result, details).
         self.disk_rows: list[tuple[str, str, str]] = []
 
+    @staticmethod
+    def missing_tool(benchmark: str) -> str | None:
+        """The program `benchmark` needs if it is not installed, otherwise None."""
+        command = _BENCHMARKS[benchmark][1]
+        return None if shutil.which(command) else command
+
     def run(self) -> None:
         for benchmark in self._benchmarks:
             if self._stop_event.is_set():
                 return
-            label, command = _BENCHMARKS[benchmark]
-            label = tr(label)
-            if not shutil.which(command):
+            label = tr(_BENCHMARKS[benchmark][0])
+            command = self.missing_tool(benchmark)
+            if command:
                 self.resultReady.emit(label, tr("Not available"), tr("{command} is not installed", command=command))
                 continue
             self.resultReady.emit(label, tr("Running"), "")

@@ -338,6 +338,23 @@ class TestBenchmarkLock(ServerTestCase):
         self.assertNotIsInstance(OSError("x"), BenchmarkBusyError)
 
 
+class TestMissingTool(unittest.TestCase):
+    def test_a_missing_tool_is_a_result_and_nothing_runs(self):
+        class NoSysbench(FakeWorker):
+            created = []
+
+            @staticmethod
+            def missing_tool(kind):
+                return "sysbench" if kind in ("cpu", "memory") else None
+
+        run_benchmark = make_benchmark_runner(lambda: DISKS, NoSysbench)
+        response = run_benchmark({"kind": "cpu", "language": "en"})
+        self.assertEqual(response, {"label": "CPU", "result": "Not available",
+                                    "details": "sysbench is not installed on the server"})
+        self.assertEqual(NoSysbench.created, [])
+        self.assertEqual(run_benchmark({"kind": "gpu"})["result"], "1 score")
+
+
 @unittest.skipUnless(importlib.util.find_spec("PySide6"), "PySide6 fehlt")
 class TestRealWorker(unittest.TestCase):
     def test_fake_matches_the_real_benchmark_worker(self):
@@ -349,6 +366,10 @@ class TestRealWorker(unittest.TestCase):
         self.assertEqual(BenchmarkWorker(["disk"], 1, 1, 100, None).disk_rows, [])
         for kind in ("cpu", "memory", "gpu", "disk"):
             self.assertTrue(callable(getattr(BenchmarkWorker, f"_run_{kind}")))
+        with mock.patch("shutil.which", return_value=None):
+            self.assertEqual(BenchmarkWorker.missing_tool("cpu"), "sysbench")
+        with mock.patch("shutil.which", return_value="/usr/bin/fio"):
+            self.assertIsNone(BenchmarkWorker.missing_tool("disk"))
 
 
 class TestSharedSnapshot(unittest.TestCase):

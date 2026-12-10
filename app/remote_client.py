@@ -216,11 +216,12 @@ class RemoteBenchmarkWorker(QThread):
 
     def run(self) -> None:
         labels = {"cpu": tr("CPU"), "memory": tr("Memory"), "gpu": tr("GPU"), "disk": tr("Disk")}
-        try:
-            for kind in self.benchmarks:
-                if self._stop_event.is_set():
-                    return
-                self.resultReady.emit(labels[kind], tr("Running"), tr("Server benchmark"))
+        for kind in self.benchmarks:
+            if self._stop_event.is_set():
+                return
+            # Errors go into the test's own row, so its "Running" row doesn't stay behind.
+            self.resultReady.emit(labels[kind], tr("Running"), tr("Server benchmark"))
+            try:
                 result = self._post(json.dumps({"kind": kind, **self.options}).encode(),
                                     self._read_timeout(kind))
                 if self._stop_event.is_set():
@@ -230,13 +231,19 @@ class RemoteBenchmarkWorker(QThread):
                     if isinstance(row, list) and len(row) == 3:
                         self.resultReady.emit(*(str(value) for value in row))
                 # Our own label, not the server's: it has to match the "Running" row.
-                self.resultReady.emit(labels[kind], result["result"], result["details"])
-        except urllib.error.HTTPError as error:
-            if self._stop_event.is_set():
-                return
-            self.resultReady.emit(tr("Server"), tr("Failed"), _http_error_text(error))
-        except (OSError, http.client.HTTPException, ValueError, KeyError) as error:
-            if self._stop_event.is_set():
-                return
-            self.resultReady.emit(tr("Server"), tr("Failed"), str(error))
+                self.resultReady.emit(labels[kind], str(result["result"]), str(result["details"]))
+            except urllib.error.HTTPError as error:
+                if self._stop_event.is_set():
+                    return
+                self.resultReady.emit(labels[kind], tr("Failed"), _http_error_text(error))
+                # A wrong token fails every test; anything else only this one.
+                if error.code == 401:
+                    break
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
+                    AttributeError) as error:
+                if self._stop_event.is_set():
+                    return
+                self.resultReady.emit(labels[kind], tr("Failed"), str(error))
+                # The server isn't reachable or answers nonsense: the next tests would too.
+                break
         self.finished.emit()
