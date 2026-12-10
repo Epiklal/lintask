@@ -11,7 +11,7 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$APP_DIR"
 
 PKG=lintask
-BASE_VERSION=1.3.4
+BASE_VERSION=1.3.5
 MAINTAINER="${MAINTAINER:-ketchupboy <ketchupboy@ketchuppc.fritz.box>}"
 SRC=packaging/debian
 STAGE=build/deb
@@ -36,7 +36,7 @@ if dpkg --help 2>&1 | grep -q -- '--validate-version'; then
     dpkg --validate-version "$VERSION"
 fi
 for f in main.py app pages widgets scripts/lintask-smartctl lintask.desktop.in \
-         packaging/icons/lintask.svg "packaging/$METAINFO" \
+         packaging/icons/lintask.svg "packaging/$METAINFO" packaging/refresh-menus \
          "$SRC/control.in" "$SRC/postinst" "$SRC/prerm" "$SRC/postrm" "$SRC/lintask" "$SRC/setup-venv" "$SRC/migrate-wintaskmanager" \
          "$SRC/lintask-server.service" "$SRC/lintask-server.default" "$SRC/copyright"; do
     [[ -e "$f" ]] || { echo "Missing: $f" >&2; exit 1; }
@@ -61,6 +61,7 @@ ln -s "$PKG" "$STAGE/usr/bin/wintaskmanager"
 install -m 0755 scripts/lintask-smartctl "$STAGE/usr/libexec/$PKG/lintask-smartctl"
 install -m 0755 "$SRC/setup-venv" "$STAGE/usr/libexec/$PKG/setup-venv"
 install -m 0755 "$SRC/migrate-wintaskmanager" "$STAGE/usr/libexec/$PKG/migrate-wintaskmanager"
+install -m 0755 packaging/refresh-menus "$STAGE/usr/libexec/$PKG/refresh-menus"
 install -m 0644 "$SRC/lintask-server.service" "$STAGE/usr/lib/systemd/system/"
 # Will hold the access token, so only root can read it.
 install -m 0600 "$SRC/lintask-server.default" "$STAGE/etc/default/$PKG-server"

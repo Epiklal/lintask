@@ -260,7 +260,6 @@ GERMAN = {
     "GPU %": "GPU %",
     "VRAM (MB)": "VRAM (MB)",
     "Test": "Test",
-    "Server": "Server",
     "Memory (MB)": "Speicher (MB)",
     "Memory %": "Speicher %",
     "Images (*.png *.jpg *.jpeg *.bmp *.svg *.ico);;All files (*)": "Bilder (*.png *.jpg *.jpeg *.bmp *.svg *.ico);;Alle Dateien (*)",
@@ -284,6 +283,7 @@ GERMAN = {
     "Target not reachable: {mountpoint}": "Ziel nicht erreichbar: {mountpoint}",
     "No write permission on {mountpoint} - please choose another target": "Keine Schreibrechte auf {mountpoint} - bitte ein anderes Ziel wählen",
     "{command} is not installed": "{command} ist nicht installiert",
+    "{command} is not installed on the server": "{command} ist auf dem Server nicht installiert",
     "Could not read the CPU result": "CPU-Ergebnis konnte nicht gelesen werden",
     "{value} events/s": "{value} Ereignisse/s",
     "sysbench CPU, {threads} threads, {seconds} s, primes up to {prime}": "sysbench CPU, {threads} Threads, {seconds} s, Primzahlen bis {prime}",
@@ -292,6 +292,7 @@ GERMAN = {
     "Could not read the GPU result": "GPU-Ergebnis konnte nicht gelesen werden",
     "Score {score}": "Punktzahl {score}",
     "glmark2 offscreen, Refract scene": "glmark2 Offscreen, Szene Refract",
+    "vkmark headless (Vulkan), all scenes": "vkmark ohne Anzeige (Vulkan), alle Szenen",
     "No mounted disk target selected": "Kein eingebundenes Datenträger-Ziel ausgewählt",
     "{test} Read": "{test} Lesen",
     "{test} Write": "{test} Schreiben",
@@ -487,4 +488,14 @@ GERMAN = {
     "Could not change the autostart entry": "Der Autostart-Eintrag konnte nicht geändert werden",
     "Could not change the autostart entry: {error}":
         "Der Autostart-Eintrag konnte nicht geändert werden: {error}",
+    "RAM speed: {speed} MT/s": "RAM-Geschwindigkeit: {speed} MT/s",
+    "Per process only TCP connections can be measured (not e.g. QUIC/UDP), and only "
+    "for your own processes. The value on top is the exact total of all network "
+    "adapters.":
+        "Pro Prozess lassen sich nur TCP-Verbindungen messen (nicht z. B. QUIC/UDP), und nur "
+        "für deine eigenen Prozesse. Der Wert oben ist die genaue Summe aller Netzwerkadapter.",
+    "Read and written per second. Only readable for your own processes. The value on "
+    "top is how busy the busiest disk is.":
+        "Gelesen und geschrieben pro Sekunde. Nur für deine eigenen Prozesse lesbar. Der Wert "
+        "oben zeigt, wie ausgelastet der am stärksten genutzte Datenträger ist.",
 }

@@ -425,6 +425,62 @@ class TestSoftwareCenterData(unittest.TestCase):
                       (REPO / "build-rpm.sh").read_text())
 
 
+class TestMenuRefresh(ScriptTestCase):
+    """packaging/refresh-menus rebuilds KDE's menu cache for each running Plasma session."""
+
+    def setUp(self):
+        super().setUp()
+        for tool in ("cat", "cut", "xargs", "sh"):
+            os.symlink(shutil.which(tool), self.root / tool)
+        write_executable(self.root / "stat", "#!/bin/sh\necho 1000\n")
+        write_executable(self.root / "getent", "#!/bin/sh\necho 'anna:x:1000:1000::/home/anna:/bin/sh'\n")
+        self.log = self.root / "runuser.log"
+        write_executable(self.root / "runuser",
+                         f'#!/bin/sh\nfor a in "$@"; do echo "$a"; done > {self.log}\n')
+        self.proc = self.root / "proc"
+
+    def add_process(self, pid: int, comm: str, environ: bytes = b"") -> None:
+        directory = self.proc / str(pid)
+        directory.mkdir(parents=True)
+        (directory / "comm").write_text(comm + "\n")
+        (directory / "environ").write_bytes(environ)
+
+    def refresh(self):
+        return self.run_script(REPO / "packaging" / "refresh-menus",
+                               env={"LINTASK_PROC_ROOT": str(self.proc)})
+
+    def test_plasma_session_gets_its_cache_rebuilt_with_its_environment(self):
+        write_executable(self.root / "kbuildsycoca6", "#!/bin/sh\n")
+        self.add_process(10, "bash")
+        self.add_process(42, "plasmashell", b"XDG_MENU_PREFIX=plasma-\0LANG=de_DE.UTF-8\0A=with space\0")
+        result = self.refresh()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(),
+                         ["-u", "anna", "--", "env", "-i", "XDG_MENU_PREFIX=plasma-",
+                          "LANG=de_DE.UTF-8", "A=with space", "timeout", "60", "kbuildsycoca6"])
+
+    def test_nothing_happens_without_plasma(self):
+        write_executable(self.root / "kbuildsycoca6", "#!/bin/sh\n")
+        self.add_process(10, "gnome-shell")
+        result = self.refresh()
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(self.log.exists())
+
+    def test_missing_kde_tools_are_not_an_error(self):
+        self.add_process(42, "plasmashell", b"LANG=C\0")
+        result = self.refresh()
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(self.log.exists())
+
+    def test_every_package_installs_and_runs_it(self):
+        for script, hook in (("build-deb.sh", "packaging/debian/postinst"),
+                             ("packaging/rpm/lintask.spec", "packaging/rpm/lintask.spec"),
+                             ("packaging/arch/PKGBUILD", "packaging/arch/lintask.install")):
+            with self.subTest(script=script):
+                self.assertIn("packaging/refresh-menus", (REPO / script).read_text())
+                self.assertIn("/refresh-menus", (REPO / hook).read_text())
+
+
 class TestServerUnit(unittest.TestCase):
     def test_options_under_the_old_name_keep_working(self):
         unit = (DEBIAN / "lintask-server.service").read_text()

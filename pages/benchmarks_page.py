@@ -38,6 +38,28 @@ _BENCHMARKS = {
     "disk": (N_("Disk"), "fio"),
 }
 
+# glmark2 draws through X11 even off-screen, so it can't run on a server without a
+# display. vkmark has a headless mode that renders on the GPU with Vulkan alone.
+GPU_TOOLS = ("glmark2", "vkmark")
+# vkmark's default set of 13 scenes takes about 10 s each.
+VKMARK_TIMEOUT = 300
+
+
+def has_display() -> bool:
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def gpu_tools() -> list[str]:
+    """The GPU benchmarks that can run here, best first."""
+    return [tool for tool in (GPU_TOOLS if has_display() else GPU_TOOLS[1:])
+            if shutil.which(tool)]
+
+
+def _last_line(output: str) -> str:
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
 # CrystalDiskMark's default profile: name, block size, queue depth (one thread each).
 # All reads run first, then all writes, as CrystalDiskMark does with "All".
 DISK_TESTS = (
@@ -134,13 +156,24 @@ class BenchmarkWorker(StoppableWorker):
         # resultReady: (area, result, details).
         self.disk_rows: list[tuple[str, str, str]] = []
 
+    @staticmethod
+    def missing_tool(benchmark: str) -> str | None:
+        """The program `benchmark` needs if it is not installed, otherwise None."""
+        if benchmark == "gpu":
+            if gpu_tools():
+                return None
+            # Without a display only vkmark helps, so that is the one to install.
+            return GPU_TOOLS[0] if has_display() else GPU_TOOLS[1]
+        command = _BENCHMARKS[benchmark][1]
+        return None if shutil.which(command) else command
+
     def run(self) -> None:
         for benchmark in self._benchmarks:
             if self._stop_event.is_set():
                 return
-            label, command = _BENCHMARKS[benchmark]
-            label = tr(label)
-            if not shutil.which(command):
+            label = tr(_BENCHMARKS[benchmark][0])
+            command = self.missing_tool(benchmark)
+            if command:
                 self.resultReady.emit(label, tr("Not available"), tr("{command} is not installed", command=command))
                 continue
             self.resultReady.emit(label, tr("Running"), "")
@@ -180,13 +213,39 @@ class BenchmarkWorker(StoppableWorker):
         return f"{float(match.group(1)):.0f} MiB/s", tr("sysbench memory, 1 GiB")
 
     def _run_gpu(self) -> tuple[str, str]:
-        output = self._run_command(
-            ["glmark2", "--off-screen", "--benchmark", "refract"], timeout=40, check=True,
-        ).stdout
-        match = re.search(r"glmark2 Score:\s*(\d+)", output)
+        """glmark2 where there is a display, otherwise (or if it fails) vkmark."""
+        error = ValueError(tr("{command} is not installed", command=GPU_TOOLS[1]))
+        for tool in gpu_tools():
+            try:
+                return getattr(self, f"_run_{tool}")()
+            except WorkerStopped:
+                raise
+            except (OSError, subprocess.SubprocessError, ValueError) as failure:
+                error = failure
+        raise error
+
+    def _run_glmark2(self) -> tuple[str, str]:
+        completed = self._run_command(
+            ["glmark2", "--off-screen", "--benchmark", "refract"], timeout=40)
+        match = re.search(r"glmark2 Score:\s*(\d+)", completed.stdout)
         if not match:
-            raise ValueError(tr("Could not read the GPU result"))
+            # glmark2 ends with exit code 0 even when it can't draw at all.
+            raise ValueError(_last_line(completed.stderr) or _last_line(completed.stdout)
+                             or tr("Could not read the GPU result"))
         return tr("Score {score}", score=match.group(1)), tr("glmark2 offscreen, Refract scene")
+
+    def _run_vkmark(self) -> tuple[str, str]:
+        completed = self._run_command(["vkmark", "--winsys", "headless"], timeout=VKMARK_TIMEOUT)
+        match = re.search(r"vkmark Score:\s*(\d+)", completed.stdout)
+        if not match:
+            raise ValueError(_last_line(completed.stderr) or _last_line(completed.stdout)
+                             or tr("Could not read the GPU result"))
+        # Shows whether it ran on the graphics card and not on a software renderer.
+        device = re.search(r"Device Name:\s*(.+)", completed.stdout)
+        details = tr("vkmark headless (Vulkan), all scenes")
+        if device:
+            details += f", {device.group(1).strip()}"
+        return tr("Score {score}", score=match.group(1)), details
 
     def _run_disk(self) -> tuple[str, str]:
         """CrystalDiskMark's default test set with fio: every test runs `disk_runs` times

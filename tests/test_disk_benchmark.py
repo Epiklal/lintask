@@ -2,6 +2,7 @@
 best run and what it reports. fio itself is a stub, so the tests take no disk time.
 """
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -172,6 +173,46 @@ class TestRemoteDiskRows(unittest.TestCase):
         self.assertGreater(post.call_args.args[1], 360)
         self.assertEqual(emitted[1:], [("SEQ1M Q8T1 Read", "1.00 MB/s", "x"),
                                        (emitted[0][0], "1 / 2 MB/s", "summary")])
+
+
+@unittest.skipUnless(importlib.util.find_spec("PySide6"), "PySide6 fehlt")
+class TestRemoteBenchmarkErrors(unittest.TestCase):
+    def run_worker(self, kinds, post):
+        from app.remote_client import RemoteBenchmarkWorker
+
+        worker = RemoteBenchmarkWorker("127.0.0.1", 1, "token", kinds, 1, 1, 100, None)
+        emitted = []
+        worker.resultReady.connect(lambda *row: emitted.append(row))
+        with mock.patch.object(worker, "_post", side_effect=post):
+            worker.run()
+        return emitted
+
+    @staticmethod
+    def http_error(code, message):
+        import urllib.error
+        return urllib.error.HTTPError("http://x", code, "", {},
+                                      io.BytesIO(json.dumps({"error": message}).encode()))
+
+    def test_a_failed_test_ends_up_in_its_own_row_and_the_next_ones_run(self):
+        answers = [self.http_error(400, "boom"), {"result": "Score 1", "details": "glmark2"}]
+
+        def post(body, timeout):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        emitted = self.run_worker(["cpu", "gpu"], post)
+        from app.i18n import tr
+
+        self.assertEqual([row[1:] for row in emitted[1::2]],
+                         [(tr("Failed"), "boom"), ("Score 1", "glmark2")])
+        self.assertEqual(emitted[0][0], emitted[1][0])
+
+    def test_an_unreachable_server_stops_after_the_first_test(self):
+        emitted = self.run_worker(["cpu", "gpu"], OSError("refused"))
+        self.assertEqual(len(emitted), 2)
+        self.assertEqual((emitted[1][0], emitted[1][2]), (emitted[0][0], "refused"))
 
 
 if __name__ == "__main__":

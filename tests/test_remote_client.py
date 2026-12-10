@@ -104,5 +104,35 @@ class TestTokenStaysWithTheServer(unittest.TestCase):
         self.assertEqual(proxy.requests, [])
 
 
+@unittest.skipUnless(importlib.util.find_spec("PySide6"), "PySide6 fehlt")
+class TestStopWhileTheServerHangs(unittest.TestCase):
+    def test_stop_ends_the_thread_quickly(self):
+        """A server that accepts the connection but never answers used to keep the
+        thread running past stop(); deleting it then aborted the app (SIGABRT)."""
+        import socket
+        import time
+
+        from PySide6.QtCore import QCoreApplication
+
+        from app.remote_client import RemoteSnapshotWorker
+
+        QCoreApplication.instance() or QCoreApplication([])
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        worker = RemoteSnapshotWorker("127.0.0.1", listener.getsockname()[1], TOKEN,
+                                      interval=10)
+        worker.start()
+        deadline = time.monotonic() + 5
+        while worker._conn is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(worker._conn, "the worker never sent its request")
+        started = time.monotonic()
+        worker.stop()
+        self.assertTrue(worker.isFinished())
+        self.assertLess(time.monotonic() - started, 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

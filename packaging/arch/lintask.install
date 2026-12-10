@@ -2,6 +2,7 @@
 
 post_install() {
     systemctl daemon-reload >/dev/null 2>&1 || true
+    /usr/lib/lintask/refresh-menus >/dev/null 2>&1 || true
     cat <<'MSG'
 ==> Lintask: start it from the application menu or run  lintask  in a terminal.
 ==> Remote monitoring (optional):  sudo systemctl enable --now lintask-server

@@ -888,6 +888,7 @@ class MainWindow(QMainWindow):
             self.settings.smart_sudo_enabled, memory_view=self.memory_page,
             settings=self.settings, live_history=self.live_history,
         )
+        self.processes_page.set_local_ram_speed(self.performance_page.ram_speed_mhz)
         self.history_page = HistoryPage(self.settings, self.history)
         self.sensors_page = SensorsPage()
         self.services_page = ServicesPage()
@@ -1291,7 +1292,9 @@ class MainWindow(QMainWindow):
             self.autostart_page.set_remote_autostart(None)
             self.docker_page.set_remote_docker(None)
             return
-        self.processes_page.set_remote_rows(payload.get("processes"))
+        self.processes_page.set_remote_rows(payload.get("processes"),
+                                            payload.get("process_extras"),
+                                            payload.get("ram_speed_mhz"))
         self.memory_page.set_remote_data(payload)
         self.sensors_page.set_remote_sensors(payload.get("sensors"))
         self.services_page.set_remote_services(payload.get("services"))

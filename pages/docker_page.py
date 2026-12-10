@@ -233,9 +233,10 @@ class DockerPage(QWidget):
     def _on_rows_ready(self, rows: list[DockerContainerRow]) -> None:
         self.info_label.setVisible(False)
         selected_id = self._selected_id()
-        self.model.set_rows(rows)
-        if selected_id is not None:
-            self._reselect_id(selected_id)
+        with self.table.keep_scroll_position():
+            self.model.set_rows(rows)
+            if selected_id is not None:
+                self._reselect_id(selected_id)
 
     def _on_unavailable(self, message: str) -> None:
         self.model.set_rows([])

@@ -13,7 +13,7 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$APP_DIR"
 
 PKG=lintask
-BASE_VERSION=1.3.4
+BASE_VERSION=1.3.5
 STAGE=build/rpm
 OUT_DIR=dist
 
@@ -51,7 +51,7 @@ tar -czf "$STAGE/SOURCES/$PKG-$VERSION.tar.gz" \
     --exclude=__pycache__ --exclude='*.py[cod]' --exclude='*.swp' \
     --transform "s|^|$PKG-$VERSION/|" \
     main.py app pages widgets scripts/lintask-smartctl lintask.desktop.in README.md \
-    packaging/icons/lintask.svg packaging/io.github.epiklal.lintask.metainfo.xml \
+    packaging/icons/lintask.svg packaging/io.github.epiklal.lintask.metainfo.xml packaging/refresh-menus \
     packaging/arch/lintask packaging/debian/lintask-server.service \
     packaging/debian/lintask-server.default packaging/debian/copyright
 

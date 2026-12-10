@@ -220,6 +220,13 @@ sed "s|@APP_DIR@|$escaped_app_dir|g" "$APP_DIR/lintask.desktop.in" > "$DESKTOP_F
 chmod 644 "$DESKTOP_FILE"
 # The entry an install from before the rename created; two menu entries otherwise.
 rm -f "$LEGACY_DESKTOP_FILE"
+# KDE Plasma otherwise only shows the new entry after logging in again.
+for tool in kbuildsycoca6 kbuildsycoca5; do
+    if command -v "$tool" >/dev/null 2>&1; then
+        "$tool" >/dev/null 2>&1 || true
+        break
+    fi
+done
 
 echo
 echo "Installation finished."

@@ -34,6 +34,8 @@ MAX_DISK_RUNS = 9
 _BENCHMARK_LABELS = {"cpu": N_("CPU"), "memory": N_("Memory"), "gpu": N_("GPU"), "disk": N_("Disk")}
 # Clients from before the language switch send no language and expect German.
 _LEGACY_CLIENT_LANGUAGE = "de"
+# Process fields that clients before them reject inside a process row.
+_NEWER_PROCESS_FIELDS = ("swap_mb", "disk_mb_s", "net_mbit_s")
 # Parallel clients share one collection instead of each starting their own.
 SNAPSHOT_CACHE_SECONDS = 0.25
 # Read instead of --token, because a command line is visible to every user in `ps`.
@@ -97,6 +99,14 @@ def make_benchmark_runner(list_disks, worker_class):
             if kind == "disk" and disk_directory:
                 raise ValueError(tr("Target not allowed: {directory}", directory=disk_directory))
             disk_directory = allowed_dirs[0] if allowed_dirs else None
+        label = tr(_BENCHMARK_LABELS[kind])
+        # A missing tool is a result like on the local page, not an error: the client
+        # shows it in the test's row and goes on with the other tests.
+        missing_tool = getattr(worker_class, "missing_tool", None)
+        command = missing_tool(kind) if missing_tool else None
+        if command:
+            return {"label": label, "result": tr("Not available"),
+                    "details": tr("{command} is not installed on the server", command=command)}
         if not benchmark_lock.acquire(blocking=False):
             raise BenchmarkBusyError(tr("A benchmark is already running on the server"))
         try:
@@ -106,7 +116,7 @@ def make_benchmark_runner(list_disks, worker_class):
             result, details = getattr(worker, f"_run_{kind}")()
         finally:
             benchmark_lock.release()
-        response = {"label": tr(_BENCHMARK_LABELS[kind]), "result": result, "details": details}
+        response = {"label": label, "result": result, "details": details}
         # The single tests of the disk benchmark; older clients only show the summary.
         rows = getattr(worker, "disk_rows", None)
         if kind == "disk" and rows:
@@ -403,9 +413,13 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
     def full_snapshot() -> dict:
         process_worker._sync_process_table()
         processes = [asdict(row) for row in process_worker._collect_rows()]
-        # Older clients refuse a row with a field they don't know.
+        # Older clients refuse a row with a field they don't know, so newer fields travel
+        # separately, by PID.
+        process_extras = {}
         for row in processes:
-            del row["swap_mb"]
+            process_extras[str(row["pid"])] = {
+                key: row.pop(key) for key in _NEWER_PROCESS_FIELDS
+            }
         docker_rows, docker_error = docker_worker._collect_rows()
         gpus = poll_gpus(gpu_monitors)
         cpu_power = cpu_power_monitor.poll_watts()
@@ -430,6 +444,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
             "gpu": gpus[0],
             "gpus": gpus,
             "processes": processes,
+            "process_extras": process_extras,
             "sensors": list_hardware_sensors(),
             "ram_sensors": list_ram_sensors(),
             "services": service_worker._fetch(),

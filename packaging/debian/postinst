@@ -33,6 +33,11 @@ case "$1" in
             echo "    sudo /usr/libexec/lintask/setup-venv" >&2
         fi
 
+        # Without this, KDE Plasma only shows the menu entry after logging in again.
+        if [ -x /usr/libexec/lintask/refresh-menus ]; then
+            /usr/libexec/lintask/refresh-menus || true
+        fi
+
         if [ -d /run/systemd/system ]; then
             systemctl --system daemon-reload >/dev/null 2>&1 || true
         fi

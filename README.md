@@ -178,6 +178,7 @@ installs:
 | `sysbench` | CPU and memory benchmarks | Optional |
 | `fio` | Disk benchmark | Optional |
 | `glmark2` | GPU benchmark | Optional |
+| `vkmark` | GPU benchmark on a server without a display (Vulkan, headless) | Optional |
 | `pciutils` | Exact GPU model name (`lspci`) | Optional |
 
 "Optional" means the application runs without it; the related values or
@@ -385,7 +386,7 @@ sudo apt install ./dist/lintask_*.deb
 
 `build-deb.sh` only needs `dpkg-deb` (package `dpkg`, part of every Debian-based
 system); no `debhelper`, no `venv`, no `pip`. It prints the name of the finished file,
-e.g. `dist/lintask_1.3.4+20261209.1200.gfaead19_all.deb` (the version contains
+e.g. `dist/lintask_1.3.5+20261210.1200.gcc73d75_all.deb` (the version contains
 the build time and the Git commit; pass your own with `./build-deb.sh 1.2.3`). If
 `dist/` already holds older builds, install the file the script printed instead of
 using the `*` wildcard.
@@ -403,7 +404,7 @@ your file manager. `apt` resolves the dependencies itself:
   client libraries, and the optional tools from
   [What gets installed](#what-gets-installed): `smartmontools`, `dmidecode`,
   `lm-sensors`, `pciutils`, `sudo`, `sysbench`, `fio`, `glmark2-x11`, `qt6-wayland`.
-- **Suggests** (not installed automatically): `docker.io`, `nvidia-smi`.
+- **Suggests** (not installed automatically): `docker.io`, `nvidia-smi`, `vkmark`.
 
 #### How PySide6 is provided
 
@@ -516,7 +517,7 @@ sudo zypper install --allow-unsigned-rpm ./lintask-*.noarch.rpm  # openSUSE
 The package is not signed, which is why `zypper` needs `--allow-unsigned-rpm`;
 check the file against `SHA256SUMS` from the same release instead. `smartmontools`,
 `dmidecode`, `lm_sensors`, `pciutils` and `sudo` are installed as weak dependencies
-if available; `sysbench`, `fio`, `glmark2` and `docker` are suggested and can be
+if available; `sysbench`, `fio`, `glmark2`, `vkmark` and `docker` are suggested and can be
 installed with `dnf`/`zypper` when you want them. Where the repositories have no
 PySide6 6.6 or newer (for example openSUSE Leap or RHEL-based systems such as Rocky
 and Alma), use the [AppImage](#appimage-and-tarball-any-distribution) instead.
@@ -1250,7 +1251,7 @@ loops:
 | --- | --- | --- |
 | CPU | `sysbench` | Events per second |
 | Memory | `sysbench` | Memory throughput in MiB/s |
-| GPU | `glmark2` | Offscreen `refract` scene score |
+| GPU | `glmark2`, without a display `vkmark` | Offscreen `refract` scene score; `vkmark --winsys headless` score of all scenes |
 | Disk | `fio` | CrystalDiskMark-style read and write tests in MB/s, with IOPS and latency |
 
 Options: number of CPU threads (1 up to your number of logical processors), CPU test
@@ -1430,8 +1431,8 @@ When all of them pass, the release job publishes a GitHub Release with every
 package and a `SHA256SUMS` file attached:
 
 ```bash
-git tag v1.3.4
-git push origin v1.3.4
+git tag v1.3.5
+git push origin v1.3.5
 ```
 
 Every push to `main` and every manual run (**Actions** tab → *Build packages* →
