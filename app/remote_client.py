@@ -8,12 +8,13 @@ import socket
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from PySide6.QtCore import QThread, Signal
 
 from app.discovery import discover_servers
-from app.history import validate_payload
+from app.history import SMART_KEEP, validate_payload
 from app.i18n import current_language, tr
 
 # Far more than the largest real answer, which is a few hundred kilobytes.
@@ -43,8 +44,22 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedire
 def fetch_history(host: str, port: int, token: str, seconds: int, timeout: float = 10.0) -> dict:
     """The server's history, checked. Everything that goes wrong on the server's side
     arrives as a ValueError with a text for the user."""
+    return _fetch_history(host, port, token, f"history?seconds={int(seconds)}", timeout,
+                          validate_payload)
+
+
+def fetch_smart_history(host: str, port: int, token: str, device: str, seconds: int,
+                        timeout: float = 10.0) -> dict:
+    """The SMART history of one of the server's disks, checked like fetch_history()."""
+    query = urllib.parse.urlencode({"device": device, "seconds": int(seconds)})
+    return _fetch_history(host, port, token, f"smart-history?{query}", timeout,
+                          lambda payload: validate_payload(payload, SMART_KEEP))
+
+
+def _fetch_history(host: str, port: int, token: str, path: str, timeout: float,
+                   validate) -> dict:
     request = urllib.request.Request(
-        f"http://{host}:{port}/api/v1/history?seconds={int(seconds)}",
+        f"http://{host}:{port}/api/v1/{path}",
         headers={"Authorization": f"Bearer {token}"} if token else {},
     )
     try:
@@ -57,7 +72,7 @@ def fetch_history(host: str, port: int, token: str, seconds: int, timeout: float
     if len(body) > MAX_HISTORY_BYTES:
         raise ValueError(tr("The server sent an invalid history"))
     try:
-        return validate_payload(json.loads(body.decode("utf-8")))
+        return validate(json.loads(body.decode("utf-8")))
     except (ValueError, RecursionError):
         raise ValueError(tr("The server sent an invalid history")) from None
 

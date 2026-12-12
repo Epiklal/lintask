@@ -37,6 +37,21 @@ def nice_maximum(value: float) -> float:
     return next(factor * power for factor in (1, 2, 4, 6, 8, 10) if factor * power >= value)
 
 
+def zoomed_axis(lowest: float, highest: float, min_span: float) -> tuple[float, float]:
+    """Bottom and top of a y axis around values that barely move against their size, such
+    as the hours a disk has run: starting at zero would draw them as a flat line. The top
+    is a round span above the bottom, and the span is never below `min_span`."""
+    if lowest <= 0 or highest - lowest >= highest / 2:
+        return 0.0, nice_maximum(highest)
+    span = nice_maximum(max(highest - lowest, min_span))
+    while True:
+        quarter = span / 4
+        bottom = math.floor(lowest / quarter) * quarter
+        if bottom + span >= highest:
+            return bottom, bottom + span
+        span = nice_maximum(span * 1.01)
+
+
 def segments(times: list, values: list, step: float) -> list:
     """Index lists of the runs that belong together, split at gaps and missing values."""
     runs, current = [], []
@@ -89,13 +104,20 @@ def time_ticks(start: float, end: float, max_ticks: int) -> list:
 
 class HistoryChart(QWidget):
     """Lines of the averages, a band up to the peaks, one y axis. From the second series
-    on the line is dashed, so that the colour isn't all that tells them apart."""
+    on the line is dashed, so that the colour isn't all that tells them apart.
 
-    def __init__(self, title: str, formatter, fixed_max: float | None = None, parent=None):
+    With `states` the values are readings instead of averages (SMART counters): the texts
+    name the newest value alone, and `zoom_span` lets the y axis start above zero."""
+
+    def __init__(self, title: str, formatter, fixed_max: float | None = None, parent=None,
+                 states: bool = False, zoom_span: float | None = None):
         super().__init__(parent)
         self.title = title
         self._format = formatter
         self._fixed_max = fixed_max
+        self._states = states
+        self._zoom_span = zoom_span
+        self._minimum = 0.0
         self._dark = False
         self._bg = QColor("#ffffff")
         self._colors = dict(WIN10_CHART_COLORS)
@@ -126,9 +148,11 @@ class HistoryChart(QWidget):
         self._start, self._end, self._step = start, max(end, start + 1), step
         self._times = times
         self._series = series
-        highest = max((value for entry in series for value in entry.peak if value is not None),
-                      default=0.0)
-        self._maximum = self._fixed_max or nice_maximum(highest)
+        values = [value for entry in series for value in entry.peak if value is not None]
+        highest = max(values, default=0.0)
+        self._minimum, self._maximum = 0.0, self._fixed_max or nice_maximum(highest)
+        if self._zoom_span is not None and values and not self._fixed_max:
+            self._minimum, self._maximum = zoomed_axis(min(values), highest, self._zoom_span)
         self._hover = None
         self.update()
 
@@ -140,8 +164,11 @@ class HistoryChart(QWidget):
 
     def axis_label_width(self) -> int:
         """Room the labels of the y axis need with the current data."""
-        return max(self.fontMetrics().horizontalAdvance(self._format(self._maximum * i / 4))
+        return max(self.fontMetrics().horizontalAdvance(self._format(self._axis_value(i)))
                    for i in range(5))
+
+    def _axis_value(self, quarter: int) -> float:
+        return self._minimum + (self._maximum - self._minimum) * quarter / 4
 
     def set_label_width(self, width: int) -> None:
         """Reserve this much for the y axis, so that stacked charts share their time axis."""
@@ -159,7 +186,17 @@ class HistoryChart(QWidget):
         return plot.left() + (moment - self._start) / (self._end - self._start) * plot.width()
 
     def _y(self, plot: QRectF, value: float) -> float:
-        return plot.bottom() - min(value, self._maximum) / self._maximum * plot.height()
+        share = (min(value, self._maximum) - self._minimum) / (self._maximum - self._minimum)
+        return plot.bottom() - max(0.0, share) * plot.height()
+
+    def _summary(self, entry: ChartSeries, average, peak) -> str:
+        """The text of one series, in the header and beside the mouse."""
+        if self._states:
+            return tr("{name}: {value}", name=entry.label,
+                      value="-" if average is None else self._format(average))
+        return tr("{name}: average {average}, peak {peak}", name=entry.label,
+                  average="-" if average is None else self._format(average),
+                  peak="-" if peak is None else self._format(peak))
 
     def _pen(self, index: int, color: QColor) -> QPen:
         pen = QPen(color, 2)
@@ -204,9 +241,11 @@ class HistoryChart(QWidget):
             painter.drawLine(QPointF(x, middle), QPointF(x + 18, middle))
             averages = [value for value in entry.avg if value is not None]
             peaks = [value for value in entry.peak if value is not None]
-            text = tr("{name}: average {average}, peak {peak}", name=entry.label,
-                      average=self._format(sum(averages) / len(averages)) if averages else "-",
-                      peak=self._format(max(peaks)) if peaks else "-")
+            if self._states:
+                text = self._summary(entry, averages[-1] if averages else None, None)
+            else:
+                text = self._summary(entry, sum(averages) / len(averages) if averages else None,
+                                     max(peaks) if peaks else None)
             painter.setPen(self._muted_color())
             painter.drawText(QPointF(x + 24, y), text)
             x += 24 + metrics.horizontalAdvance(text) + 18
@@ -215,7 +254,7 @@ class HistoryChart(QWidget):
         metrics = self.fontMetrics()
         grid = _blend(self._text_color(), self._bg, 0.14)
         for i in range(5):
-            value = self._maximum * i / 4
+            value = self._axis_value(i)
             y = self._y(plot, value)
             painter.setPen(QPen(grid, 1))
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
@@ -274,9 +313,7 @@ class HistoryChart(QWidget):
             painter.setPen(QPen(self._bg, 2))
             painter.setBrush(self._color(entry))
             painter.drawEllipse(QPointF(x, self._y(plot, average)), 4, 4)
-            lines.append(tr("{name}: average {average}, peak {peak}", name=entry.label,
-                            average=self._format(average),
-                            peak=self._format(average if peak is None else peak)))
+            lines.append(self._summary(entry, average, average if peak is None else peak))
         metrics = self.fontMetrics()
         width = max(metrics.horizontalAdvance(line) for line in lines) + 16
         height = metrics.height() * len(lines) + 10

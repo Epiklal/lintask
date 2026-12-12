@@ -886,7 +886,7 @@ class MainWindow(QMainWindow):
         self.memory_page = MemoryPage(self.settings, live_history=self.live_history)
         self.performance_page = PerformancePage(
             self.settings.smart_sudo_enabled, memory_view=self.memory_page,
-            settings=self.settings, live_history=self.live_history,
+            settings=self.settings, live_history=self.live_history, history=self.history,
         )
         self.processes_page.set_local_ram_speed(self.performance_page.ram_speed_mhz)
         self.history_page = HistoryPage(self.settings, self.history)

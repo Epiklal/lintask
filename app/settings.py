@@ -237,6 +237,15 @@ class Settings:
         self._store.setValue("smart_sudo_enabled", value)
 
     @property
+    def smart_details_expanded(self) -> bool:
+        """Whether the SMART details below a disk's values are unfolded."""
+        return self._store.value("smart_details_expanded", False, type=bool)
+
+    @smart_details_expanded.setter
+    def smart_details_expanded(self, value: bool) -> None:
+        self._store.setValue("smart_details_expanded", value)
+
+    @property
     def memory_cache_option(self) -> bool:
         return self._store.value("memory_cache_option", False, type=bool)
 

@@ -90,7 +90,7 @@ are example data.
 | ![Memory view](docs/screenshots/win11-light-memory.png) | ![GPU view](docs/screenshots/win10-dark-gpu.png) |
 | **Memory**: RAM (solid) and swap (dashed) in one graph, with a plain rating of whether memory is tight | **GPU**: selectable engines, dedicated and shared GPU memory, temperature and power |
 | ![Network view](docs/screenshots/win11-dark-network.png) | ![Disk view](docs/screenshots/win10-light-disk.png) |
-| **Network**: receive (solid) and send (dashed), auto-scaled | **Disk**: active time and transfer rate of every physical disk, model, used space and SMART values (power-on hours, temperature) once hardware data is set up |
+| **Network**: receive (solid) and send (dashed), auto-scaled | **Disk**: active time and transfer rate of every physical disk, model, used space and SMART values (power-on hours, temperature, and unfolded: defective and healthy sectors, wear, every attribute and their history) once hardware data is set up |
 
 **Processes and history**
 
@@ -917,6 +917,21 @@ The left column shows a small live graph for every device; click one to see deta
   lifetime reads/writes, power cycles, power-on hours, used/total space, where it is
   mounted (also through LUKS, LVM and software RAID; bind mounts of Docker or Snap are
   left out) and temperature (SMART values see [Hardware data notes](#hardware-data-notes)).
+  - **SMART details** below the values is folded up to one line with the verdict
+    (*Good*, *Warning* or *Failing*) and the number behind it. Click it to unfold:
+    - the health in full: defective sectors (replaced ones plus those the disk can't read
+      at the moment), healthy sectors and their share, reallocation events, CRC errors
+      (usually the cable), error log entries, the last self-test; on SSDs the life used,
+      on NVMe disks also the available spare, media errors and unsafe shutdowns,
+    - every attribute the disk reports, with current, worst and threshold value, the raw
+      value and whether it is failing,
+    - **History**: how the defective sectors, temperature, data written and read, wear,
+      power-on hours, power cycles and errors developed over 7 days, 30 days, a year or
+      everything recorded. Lintask saves one reading per disk and hour while it runs, and
+      after 30 days keeps one per day for up to ten years, filed under the disk's serial
+      number so that it survives `sda` and `sdb` swapping places. Switching off
+      *Record this computer's history* stops it, **Delete history** removes it.
+    In remote mode values and history are the server's.
 - **Network**: receive (solid line) and send (dashed line). The graph
   scales automatically (shown top right, e.g. `10,0 MBit/s`). Also: adapter, link
   speed, IPv4 address and totals since boot.
@@ -1224,6 +1239,10 @@ curl -H "Authorization: Bearer $TOKEN" http://SERVER:8765/api/v1/snapshot
 # History of the last 24 hours (60 to 31536000 seconds)
 curl -H "Authorization: Bearer $TOKEN" "http://SERVER:8765/api/v1/history?seconds=86400"
 
+# SMART history of one of the server's disks (60 to 315360000 seconds)
+curl -H "Authorization: Bearer $TOKEN" \
+     "http://SERVER:8765/api/v1/smart-history?device=sda&seconds=2592000"
+
 # Run a benchmark ("cpu", "memory", "gpu" or "disk")
 curl -H "Authorization: Bearer $TOKEN" \
      -d '{"kind": "cpu", "cpu_threads": 4, "cpu_seconds": 10}' \
@@ -1237,7 +1256,9 @@ network, uptime), `cpu_model`, `gpu`, `processes`, `sensors`, `services`, `docke
 The history contains `seconds`, `step` (seconds per row), `now`, `columns` and `rows`, at
 most about 720 rows, oldest first. Each row starts with the time, followed by the average
 and the peak of each value (`cpu_avg`, `cpu_max`, ...). Rows without data are left out and
-values that weren't available are `null`.
+values that weren't available are `null`. The SMART history has the same shape; its rows
+hold the last reading of each step (`temp_c`, `reallocated_sectors`, `pending_sectors`,
+...) instead of averages and peaks.
 
 Error answers: `401` wrong or missing token, `409` a benchmark is already running, `413`
 request too large, `400` invalid request, `503` this server records no history.
@@ -1347,7 +1368,8 @@ LiveChart {
 
 - The settings file (including the server token) is readable only by your user.
 - The history file is readable only by its owner and holds system totals, no process
-  names. On a server, anyone with the token can read it through the API.
+  names, plus the SMART readings of each disk under its serial number. On a server,
+  anyone with the token can read it through the API; serial numbers are not sent.
 - The server always requires an access token unless started with `--no-auth`;
   tokens are compared in constant time.
 - Remote mode never runs actions on your local machine for data that comes from the
@@ -1388,6 +1410,7 @@ Project layout:
 | `app/system_info.py` | All data collection (processes, hardware, disks, GPU, Docker, autostart) |
 | `app/remote_server.py`, `app/remote_client.py` | Server mode and its client |
 | `app/history.py` | History: SQLite store, sampling and recording, free of Qt |
+| `app/smart_info.py` | SMART: what is read from smartctl's answer and how it is rated, free of Qt |
 | `app/memory_info.py` | Memory rating and the data view of the memory page |
 | `app/hardware_setup.py` | The *Set up hardware data with sudo* setup (helper, sudo and udev rules) |
 | `app/ui_scale.py` | UI scaling by screen resolution |
