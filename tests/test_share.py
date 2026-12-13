@@ -339,5 +339,111 @@ class TestSettingsPage(unittest.TestCase):
         self.assertTrue(self.page.remote_found_combo.isHidden())
 
 
+class TestSavedServers(unittest.TestCase):
+    """Several servers in the settings: saving, switching and removing them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from pages.settings_page import SettingsPage
+        self.settings = Settings()
+        self.addCleanup(self._forget_servers)
+        self._forget_servers()
+        self.page = SettingsPage(self.settings)
+        self.addCleanup(self.page.deleteLater)
+        self.changes = []
+        self.page.remoteConnectionChanged.connect(lambda *args: self.changes.append(args))
+
+    def _forget_servers(self):
+        self.settings.set_remote_servers([])
+        self.settings.remote_host = "127.0.0.1"
+        self.settings.remote_port = 8765
+        self.settings.remote_token = ""
+        self.settings.remote_enabled = False
+
+    def connect_to(self, name, host, token, port=8765):
+        page = self.page
+        page.remote_enabled_check.setChecked(True)
+        page.remote_name_edit.setText(name)
+        page.remote_host_edit.setText(host)
+        page.remote_port_spin.setValue(port)
+        page.remote_token_edit.setText(token)
+        page._apply_remote_connection()
+
+    def test_list_is_empty_and_locked_at_first(self):
+        self.assertEqual(self.page.remote_saved_combo.count(), 0)
+        self.assertFalse(self.page.remote_saved_combo.isEnabled())
+        self.assertFalse(self.page.remote_remove_button.isEnabled())
+
+    def test_every_applied_server_is_saved(self):
+        self.connect_to("PC", "10.0.0.1", "one")
+        self.connect_to("Proxmox", "10.0.0.2", "two")
+        combo = self.page.remote_saved_combo
+        self.assertEqual([combo.itemText(i) for i in range(combo.count())],
+                         ["PC (10.0.0.1)", "Proxmox (10.0.0.2)"])
+        self.assertEqual(combo.currentIndex(), 1)
+        self.assertTrue(self.page.remote_remove_button.isEnabled())
+        self.assertEqual(self.changes[-1], (True, "10.0.0.2", 8765, "two"))
+
+    def test_server_without_a_name_is_listed_by_its_address(self):
+        self.connect_to("", "10.0.0.1", "one")
+        self.assertEqual(self.page.remote_saved_combo.itemText(0), "10.0.0.1")
+
+    def test_switching_off_does_not_save_a_server(self):
+        self.page.remote_enabled_check.setChecked(False)
+        self.page._apply_remote_connection()
+        self.assertEqual(self.settings.remote_servers, [])
+        self.assertEqual(self.changes, [(False, "127.0.0.1", 8765, "")])
+
+    def test_choosing_a_saved_server_switches_to_it(self):
+        self.connect_to("PC", "10.0.0.1", "one")
+        self.connect_to("Proxmox", "10.0.0.2", "two", port=8800)
+        self.page.remote_enabled_check.setChecked(False)
+        self.page._apply_remote_connection()
+        self.page._use_saved_server(0)
+        self.assertEqual(self.changes[-1], (True, "10.0.0.1", 8765, "one"))
+        self.assertEqual(self.page.remote_name_edit.text(), "PC")
+        self.assertEqual(self.page.remote_token_edit.text(), "one")
+        self.assertTrue(self.settings.remote_enabled)
+        self.assertEqual(self.settings.remote_host, "10.0.0.1")
+        self.assertEqual(self.page.remote_saved_combo.currentIndex(), 0)
+        self.assertEqual(len(self.settings.remote_servers), 2)
+
+    def test_saved_servers_are_there_after_a_restart(self):
+        from pages.settings_page import SettingsPage
+        self.connect_to("PC", "10.0.0.1", "one")
+        self.connect_to("Proxmox", "10.0.0.2", "two")
+        page = SettingsPage(Settings())
+        self.addCleanup(page.deleteLater)
+        self.assertEqual(page.remote_saved_combo.count(), 2)
+        self.assertEqual(page.remote_saved_combo.currentText(), "Proxmox (10.0.0.2)")
+        self.assertEqual(page.remote_name_edit.text(), "Proxmox")
+
+    def test_removing_the_server_in_use_goes_back_to_this_pc(self):
+        self.connect_to("PC", "10.0.0.1", "one")
+        self.connect_to("Proxmox", "10.0.0.2", "two")
+        self.page._remove_saved_server()
+        self.assertEqual([s["name"] for s in self.settings.remote_servers], ["PC"])
+        self.assertEqual(self.changes[-1], (False, "127.0.0.1", 8765, ""))
+        self.assertFalse(self.settings.remote_enabled)
+        self.assertEqual(self.settings.remote_token, "")
+        self.assertFalse(self.page.remote_enabled_check.isChecked())
+        self.assertEqual(self.page.remote_token_edit.text(), "")
+        self.assertEqual(self.page.remote_saved_combo.currentIndex(), -1)
+        self.assertFalse(self.page.remote_remove_button.isEnabled())
+
+    def test_found_server_that_is_saved_brings_its_code(self):
+        self.connect_to("Proxmox", "10.0.0.2", "two")
+        self.connect_to("PC", "10.0.0.1", "one")
+        self.page._on_servers_found([{"name": "pve", "host": "10.0.0.2", "port": 8765}])
+        self.assertEqual(self.page.remote_name_edit.text(), "Proxmox")
+        self.assertEqual(self.page.remote_token_edit.text(), "two")
+        self.page._on_servers_found([{"name": "new", "host": "10.0.0.7", "port": 8765}])
+        self.assertEqual(self.page.remote_name_edit.text(), "new")
+        self.assertEqual(self.page.remote_token_edit.text(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

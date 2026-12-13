@@ -201,6 +201,54 @@ class Settings:
         self._restrict_permissions()
 
     @property
+    def remote_servers(self) -> list[dict]:
+        """The saved servers to switch between, each with name, host, port and token.
+        A connection from before this list existed counts as its only entry."""
+        if not self._store.contains("remote_servers"):
+            if not self.remote_token and self.remote_host == DEFAULT_REMOTE_HOST:
+                return []
+            return [{"name": self.remote_host, "host": self.remote_host,
+                     "port": self.remote_port, "token": self.remote_token}]
+        try:
+            data = json.loads(self._store.value("remote_servers", "[]", type=str))
+        except (TypeError, ValueError):
+            return []
+        servers = []
+        for entry in data if isinstance(data, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            host, port = entry.get("host"), entry.get("port")
+            if not isinstance(host, str) or not host or isinstance(port, bool) \
+                    or not isinstance(port, int) or not 1 <= port <= 65535:
+                continue
+            name, token = entry.get("name"), entry.get("token")
+            servers.append({"name": name if isinstance(name, str) and name else host,
+                            "host": host, "port": port,
+                            "token": token if isinstance(token, str) else ""})
+        return servers
+
+    def set_remote_servers(self, servers: list[dict]) -> None:
+        self._store.setValue("remote_servers", json.dumps(servers))
+        self._store.sync()  # the tokens are in there
+        self._restrict_permissions()
+
+    def save_remote_server(self, name: str, host: str, port: int, token: str) -> None:
+        """Adds the server to the saved ones, or updates the one at this address."""
+        servers = self.remote_servers
+        entry = {"name": name or host, "host": host, "port": port, "token": token}
+        for index, server in enumerate(servers):
+            if (server["host"], server["port"]) == (host, port):
+                servers[index] = entry
+                break
+        else:
+            servers.append(entry)
+        self.set_remote_servers(servers)
+
+    def remove_remote_server(self, host: str, port: int) -> None:
+        self.set_remote_servers([server for server in self.remote_servers
+                                 if (server["host"], server["port"]) != (host, port)])
+
+    @property
     def share_enabled(self) -> bool:
         """"Share this PC": the window runs a server for other computers."""
         return self._store.value("share_enabled", False, type=bool)

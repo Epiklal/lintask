@@ -1081,6 +1081,11 @@ no terminal, no sudo and no service:
    filled in; enter the access code (case and dashes don't matter) and click
    **Apply server connection**.
 
+Every server you connect to this way is kept under **Saved servers**, with the name you
+gave it and its access code. Choosing one there switches to it right away, so you can go
+back and forth between, say, your PC and a home server; **Remove** takes the chosen one
+off the list.
+
 The server runs as your own user as long as Lintask is open on the PC, also when it is
 closed to the panel (switching sharing on also switches on **Keep running in the panel
 when closed**). With **Start in the panel at login** the PC is shared again after every

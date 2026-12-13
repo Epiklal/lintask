@@ -111,5 +111,58 @@ class TestCpuGraph(unittest.TestCase):
         self.assertEqual(settings.cpu_graph, "ccds")
 
 
+class TestRemoteServers(unittest.TestCase):
+    """The list of saved servers to switch between."""
+
+    setUp = TestLegacyMigration.setUp
+    _restore_settings_path = staticmethod(TestLegacyMigration._restore_settings_path)
+    _write = TestLegacyMigration._write
+
+    def test_nothing_saved_at_first(self):
+        self.assertEqual(Settings().remote_servers, [])
+
+    def test_connection_from_before_the_list_is_its_only_entry(self):
+        self._write(self.path, "[General]\nremote_host=10.0.0.9\nremote_port=8800\n"
+                               "remote_token=old-token\n", 0o600)
+        self.assertEqual(Settings().remote_servers, [
+            {"name": "10.0.0.9", "host": "10.0.0.9", "port": 8800, "token": "old-token"}])
+
+    def test_servers_are_kept_for_the_next_start(self):
+        settings = Settings()
+        settings.save_remote_server("Proxmox", "10.0.0.1", 8765, "a,b \"c\"")
+        settings.save_remote_server("", "10.0.0.2", 8765, "second")
+        self.assertEqual(Settings().remote_servers, [
+            {"name": "Proxmox", "host": "10.0.0.1", "port": 8765, "token": "a,b \"c\""},
+            {"name": "10.0.0.2", "host": "10.0.0.2", "port": 8765, "token": "second"}])
+        self.assertEqual(_mode(self.path), 0o600)
+
+    def test_saving_the_same_address_again_updates_it(self):
+        settings = Settings()
+        settings.save_remote_server("old", "10.0.0.1", 8765, "one")
+        settings.save_remote_server("other port", "10.0.0.1", 8800, "two")
+        settings.save_remote_server("new", "10.0.0.1", 8765, "three")
+        self.assertEqual([(s["name"], s["port"], s["token"]) for s in settings.remote_servers],
+                         [("new", 8765, "three"), ("other port", 8800, "two")])
+
+    def test_removed_server_is_gone_and_the_old_connection_does_not_come_back(self):
+        self._write(self.path, "[General]\nremote_host=10.0.0.9\nremote_token=old\n", 0o600)
+        settings = Settings()
+        settings.remove_remote_server("10.0.0.9", 8765)
+        self.assertEqual(Settings().remote_servers, [])
+
+    def test_broken_entries_are_skipped(self):
+        settings = Settings()
+        settings.set_remote_servers([
+            "text", {"host": "", "port": 8765}, {"host": "10.0.0.1", "port": "8765"},
+            {"host": "10.0.0.1", "port": 70000}, {"host": "10.0.0.1", "port": True},
+            {"host": "10.0.0.3", "port": 8765, "name": 5, "token": None}])
+        self.assertEqual(settings.remote_servers, [
+            {"name": "10.0.0.3", "host": "10.0.0.3", "port": 8765, "token": ""}])
+        settings._store.setValue("remote_servers", "{not json")
+        self.assertEqual(settings.remote_servers, [])
+        settings._store.setValue("remote_servers", "{}")
+        self.assertEqual(settings.remote_servers, [])
+
+
 if __name__ == "__main__":
     unittest.main()

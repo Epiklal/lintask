@@ -30,7 +30,7 @@ from app.i18n import N_, tr
 from app import login_autostart, tray, ui_scale
 from app.remote_client import DiscoveryWorker
 from app.remote_server import format_access_code
-from app.settings import Settings
+from app.settings import DEFAULT_REMOTE_HOST, Settings
 from app.themes import SCHEMES
 
 QSS_TEMPLATES = {
@@ -192,6 +192,20 @@ class SettingsPage(QWidget):
         remote_box = QGroupBox(tr("Remote server"))
         self.remote_enabled_check = QCheckBox(tr("Use data from the server"))
         self.remote_enabled_check.setChecked(settings.remote_enabled)
+        self.remote_saved_combo = QComboBox()
+        self.remote_saved_combo.setPlaceholderText(tr("No server saved yet"))
+        self.remote_saved_combo.setToolTip(tr(
+            "Choosing a server here switches to it right away."))
+        self.remote_saved_combo.activated.connect(self._use_saved_server)
+        self.remote_remove_button = QPushButton(tr("Remove"))
+        self.remote_remove_button.setToolTip(tr(
+            "Takes the chosen server off this list, together with its access code."))
+        self.remote_remove_button.clicked.connect(self._remove_saved_server)
+        remote_saved_row = QHBoxLayout()
+        remote_saved_row.addWidget(self.remote_saved_combo, stretch=1)
+        remote_saved_row.addWidget(self.remote_remove_button)
+        self.remote_name_edit = QLineEdit()
+        self.remote_name_edit.setPlaceholderText(tr("Any name, for example Proxmox"))
         self.remote_host_edit = QLineEdit(settings.remote_host)
         self.remote_host_edit.setPlaceholderText(tr("127.0.0.1 or server IP"))
         self.remote_search_button = QPushButton(tr("Search network"))
@@ -218,12 +232,15 @@ class SettingsPage(QWidget):
         self._discovery: DiscoveryWorker | None = None
         remote_form = QFormLayout(remote_box)
         remote_form.addRow(self.remote_enabled_check)
+        remote_form.addRow(tr("Saved servers:"), remote_saved_row)
+        remote_form.addRow(tr("Name:"), self.remote_name_edit)
         remote_form.addRow(tr("Server IP:"), remote_host_row)
         remote_form.addRow("", self.remote_found_combo)
         remote_form.addRow("", self.remote_search_status)
         remote_form.addRow("Port:", self.remote_port_spin)
         remote_form.addRow(tr("Access code:"), self.remote_token_edit)
         remote_form.addRow(self.remote_connect_button)
+        self._show_saved_servers()
 
         share_box = QGroupBox(tr("Share this PC"))
         self.share_check = QCheckBox(tr("Let other computers show the data of this PC"))
@@ -368,16 +385,20 @@ class SettingsPage(QWidget):
         self.performanceIntervalChanged.emit(value)
 
     def _apply_remote_connection(self) -> None:
-        host = self.remote_host_edit.text().strip() or "127.0.0.1"
+        host = self.remote_host_edit.text().strip() or DEFAULT_REMOTE_HOST
         port = self.remote_port_spin.value()
         token = self.remote_token_edit.text().strip()
+        enabled = self.remote_enabled_check.isChecked()
         self.settings.remote_host = host
         self.settings.remote_port = port
         self.settings.remote_token = token
-        self.settings.remote_enabled = self.remote_enabled_check.isChecked()
-        self.remoteConnectionChanged.emit(
-            self.remote_enabled_check.isChecked(), host, port, token
-        )
+        self.settings.remote_enabled = enabled
+        if enabled:
+            # Every server that was connected once stays in the list to switch back to.
+            self.settings.save_remote_server(
+                self.remote_name_edit.text().strip(), host, port, token)
+        self._show_saved_servers()
+        self.remoteConnectionChanged.emit(enabled, host, port, token)
 
     # --- Share this PC ---
 
@@ -404,6 +425,55 @@ class SettingsPage(QWidget):
         QApplication.clipboard().setText(self.share_code_edit.text())
 
     # --- Remote server ---
+
+    def _show_saved_servers(self) -> None:
+        """Fills the list of saved servers and marks the one the settings point at."""
+        combo = self.remote_saved_combo
+        combo.clear()
+        servers = self.settings.remote_servers
+        for server in servers:
+            name, host = server["name"], server["host"]
+            combo.addItem(name if name == host else f"{name} ({host})", server)
+        active = (self.settings.remote_host, self.settings.remote_port)
+        index = next((i for i, server in enumerate(servers)
+                      if (server["host"], server["port"]) == active), -1)
+        combo.setCurrentIndex(index)
+        combo.setEnabled(bool(servers))
+        self.remote_remove_button.setEnabled(index >= 0)
+        if index >= 0:
+            self.remote_name_edit.setText(servers[index]["name"])
+
+    def _use_saved_server(self, index: int) -> None:
+        """Choosing a saved server connects to it without a second click."""
+        server = self.remote_saved_combo.itemData(index)
+        if not server:
+            return
+        self.remote_name_edit.setText(server["name"])
+        self.remote_host_edit.setText(server["host"])
+        self.remote_port_spin.setValue(server["port"])
+        self.remote_token_edit.setText(server["token"])
+        self.remote_enabled_check.setChecked(True)
+        self._apply_remote_connection()
+
+    def _remove_saved_server(self) -> None:
+        server = self.remote_saved_combo.currentData()
+        if not server:
+            return
+        host, port = server["host"], server["port"]
+        self.settings.remove_remote_server(host, port)
+        if (self.settings.remote_host, self.settings.remote_port) == (host, port):
+            # It was the one in use: back to this PC, and its code is forgotten too.
+            was_enabled = self.settings.remote_enabled
+            self.settings.remote_host = DEFAULT_REMOTE_HOST
+            self.settings.remote_token = ""
+            self.settings.remote_enabled = False
+            self.remote_name_edit.clear()
+            self.remote_host_edit.setText(DEFAULT_REMOTE_HOST)
+            self.remote_token_edit.clear()
+            self.remote_enabled_check.setChecked(False)
+            if was_enabled:
+                self.remoteConnectionChanged.emit(False, DEFAULT_REMOTE_HOST, port, "")
+        self._show_saved_servers()
 
     def _search_servers(self) -> None:
         if self._discovery is not None:
@@ -439,8 +509,17 @@ class SettingsPage(QWidget):
         server = self.remote_found_combo.itemData(index)
         if not server:
             return
+        self.remote_name_edit.setText(server["name"])
         self.remote_host_edit.setText(server["host"])
         self.remote_port_spin.setValue(server["port"])
+        saved = next((entry for entry in self.settings.remote_servers
+                      if (entry["host"], entry["port"]) == (server["host"], server["port"])),
+                     None)
+        if saved:  # known already: keep its name and code instead of asking again
+            self.remote_name_edit.setText(saved["name"])
+            self.remote_token_edit.setText(saved["token"])
+        else:
+            self.remote_token_edit.clear()
         self.remote_enabled_check.setChecked(True)
         self.remote_search_status.setText(tr(
             "Found {name}. Enter the access code shown there and click \"Apply server "
