@@ -981,15 +981,16 @@ group).
 Only shown on a Proxmox VE host, or while the remote server is one. Lists the virtual
 machines and LXC containers of the node with ID, type, status, CPU % (of the guest's
 own cores, as in the Proxmox web interface), cores, memory, assigned memory, memory %,
-GPU %, GPU memory and uptime. Search by name; **★ Favorite**, **Choose image...** and
+graphics card, GPU %, GPU memory and uptime. Search by name; **★ Favorite**, **Choose image...** and
 **Rename...** work as on the Docker tab.
 
 - The list comes from `pvesh get /cluster/resources` (which needs root, so run the
   server as root on the host). CPU % is measured live from the guest's cgroup.
-- **GPU**: a container sharing the host's graphics card (`/dev/nvidia*` or `/dev/dri`
-  passed into an LXC) shows the GPU use of its processes, found by their cgroup.
+- **GPU**: a container sharing the host's graphics card (`devN: /dev/nvidia0` or
+  `/dev/dri/...`, or an `lxc.mount.entry` of them) shows that card by name, and the GPU
+  use of its processes, found by their cgroup.
 - A card **passed through** to a VM (`hostpciN`, also through a PCI resource mapping)
-  appears by name in *Passed-through GPU*. The guest's driver owns that card, so its
+  appears by name, marked *(passed through)*. The guest's driver owns that card, so its
   load can only be read inside the VM.
 
 ### Autostart

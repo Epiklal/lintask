@@ -18,6 +18,7 @@ from app.vm_info import (  # noqa: E402
     VmWorker,
     guest_of_pid,
     parse_hostpci,
+    parse_lxc_gpu_devices,
     parse_pci_mappings,
     vm_row_from_dict,
 )
@@ -57,7 +58,7 @@ def make_worker(output=None, gpu=None):
 class TestGuestList(unittest.TestCase):
     def collect(self, worker, **patches):
         with mock.patch.object(vm_info, "_cgroup_cpu_usec", return_value=None), \
-                mock.patch.object(VmWorker, "_passthrough_gpu", return_value=""):
+                mock.patch.object(VmWorker, "_guest_gpus", return_value=("", False)):
             return worker._collect_rows()
 
     def test_guests_of_this_node_without_templates(self):
@@ -106,7 +107,7 @@ class TestGuestList(unittest.TestCase):
         worker = make_worker()
         # 8 cores, 4 s of CPU time in 1 s: half of the VM's cores.
         samples = iter([(0.0, 1_000_000), (1.0, 5_000_000)])
-        with mock.patch.object(VmWorker, "_passthrough_gpu", return_value=""):
+        with mock.patch.object(VmWorker, "_guest_gpus", return_value=("", False)):
             for _ in range(2):
                 now, usage = next(samples)
                 with mock.patch.object(vm_info.time, "monotonic", return_value=now), \
@@ -121,21 +122,24 @@ class TestGuestList(unittest.TestCase):
                12: {"gpu_percent": 5.0, "vram_mb": 300.0},
                13: {"gpu_percent": 50.0, "vram_mb": 100.0}}  # a host process
         worker = make_worker(gpu=gpu)
-        with mock.patch.object(vm_info, "guest_of_pid", side_effect={11: 100, 12: 100, 13: None}.get):
+        with mock.patch.object(vm_info, "guest_of_pid", side_effect={11: 100, 12: 100, 13: None}.get), \
+                mock.patch.object(VmWorker, "_host_gpu_name", return_value="NVIDIA GeForce RTX 3060"):
             rows, _error = self.collect(worker)
         lxc, vm, stopped = rows
         self.assertEqual((lxc.gpu_percent, lxc.gpu_vram_mb), (35.0, 9300.0))
-        self.assertEqual((vm.gpu_percent, vm.gpu_vram_mb), (0.0, 0.0))
+        # No card in its configuration (a privileged container), but the host has only one.
+        self.assertEqual(lxc.gpu, "NVIDIA GeForce RTX 3060")
+        self.assertEqual((vm.gpu_percent, vm.gpu_vram_mb, vm.gpu), (0.0, 0.0, ""))
         self.assertIsNone(stopped.gpu_vram_mb)
 
     def test_passed_through_card_has_a_name_but_no_load(self):
         worker = make_worker(gpu={})
         with mock.patch.object(vm_info, "_cgroup_cpu_usec", return_value=None), \
-                mock.patch.object(VmWorker, "_passthrough_gpu",
-                                  side_effect=lambda vmid: "NVIDIA GeForce RTX 3060" if vmid == 101 else ""):
+                mock.patch.object(VmWorker, "_guest_gpus", side_effect=lambda vmid, _kind:
+                                  ("NVIDIA GeForce RTX 3060", True) if vmid == 101 else ("", False)):
             rows, _error = worker._collect_rows()
         vm = next(row for row in rows if row.vmid == 101)
-        self.assertEqual(vm.passthrough_gpu, "NVIDIA GeForce RTX 3060")
+        self.assertEqual((vm.gpu, vm.passthrough_gpu), ("NVIDIA GeForce RTX 3060",) * 2)
         self.assertIsNone(vm.gpu_percent)
 
     def test_missing_proxmox_is_final(self):
@@ -188,8 +192,47 @@ class TestParsing(unittest.TestCase):
             with mock.patch.object(vm_info, "_QEMU_CONFIG_DIR", configs), \
                     mock.patch.object(vm_info, "_PCI_DEVICES", devices), \
                     mock.patch.object(vm_info, "_lspci_gpu_name", return_value="NVIDIA GeForce RTX 3060"):
-                self.assertEqual(worker._passthrough_gpu(101), "NVIDIA GeForce RTX 3060")
-                self.assertEqual(worker._passthrough_gpu(102), "")
+                self.assertEqual(worker._guest_gpus(101, "qemu"), ("NVIDIA GeForce RTX 3060", True))
+                self.assertEqual(worker._guest_gpus(102, "qemu"), ("", False))
+
+    def test_devices_handed_into_a_container(self):
+        config = ("hostname: satis-server\ndev0: /dev/nvidia0,mode=0666\ndev1: /dev/nvidiactl,mode=0666\n"
+                  "dev2: path=/dev/dri/renderD128,gid=104\ndev5: /dev/net/tun,mode=0666\n"
+                  "lxc.mount.entry: /dev/dri dev/dri none bind,optional,create=dir\n"
+                  "lxc.cgroup2.devices.allow: c 195:* rwm\n[snapshot]\ndev0: /dev/nvidia1\n")
+        self.assertEqual(parse_lxc_gpu_devices(config),
+                         ["/dev/nvidia0", "/dev/dri/renderD128", "/dev/dri"])
+
+    def test_container_shows_the_card_it_shares(self):
+        with tempfile.TemporaryDirectory() as root:
+            configs = os.path.join(root, "lxc")
+            nvidia = os.path.join(root, "nvidia")
+            drm = os.path.join(root, "drm")
+            pci = os.path.join(root, "pci")
+            for path in (configs, os.path.join(nvidia, "0000:01:00.0"), drm,
+                         os.path.join(pci, "0000:0a:00.0")):
+                os.makedirs(path)
+            with open(os.path.join(nvidia, "0000:01:00.0", "information"), "w") as f:
+                f.write("Model: \t\t NVIDIA GeForce RTX 3060\nDevice Minor: \t 0\n")
+            for node in ("card1", "renderD129"):
+                os.makedirs(os.path.join(drm, node))
+                os.symlink(os.path.join(pci, "0000:0a:00.0"), os.path.join(drm, node, "device"))
+            with open(os.path.join(configs, "100.conf"), "w") as f:
+                f.write("dev0: /dev/nvidia0,mode=0666\ndev1: /dev/nvidiactl\n")
+            with open(os.path.join(configs, "104.conf"), "w") as f:
+                f.write("dev0: /dev/dri/renderD129,gid=104\n")
+            with open(os.path.join(configs, "105.conf"), "w") as f:
+                f.write("lxc.mount.entry: /dev/dri dev/dri none bind,optional,create=dir\n")
+            names = {"0000:01:00.0": "NVIDIA GeForce RTX 3060", "0000:0a:00.0": "Intel Arc A380"}
+            worker = VmWorker()
+            with mock.patch.object(vm_info, "_LXC_CONFIG_DIR", configs), \
+                    mock.patch.object(vm_info, "_NVIDIA_PROC_GPUS", nvidia), \
+                    mock.patch.object(vm_info, "_DRM_CLASS", drm), \
+                    mock.patch.object(vm_info, "_lspci_gpu_name", side_effect=names.get):
+                self.assertEqual(worker._guest_gpus(100, "lxc"), ("NVIDIA GeForce RTX 3060", False))
+                self.assertEqual(worker._guest_gpus(104, "lxc"), ("Intel Arc A380", False))
+                self.assertEqual(worker._guest_gpus(105, "lxc"), ("Intel Arc A380", False))
+                self.assertEqual(worker._guest_gpus(106, "lxc"), ("", False))
 
     def test_row_from_a_newer_server(self):
         row = vm_row_from_dict({"vmid": 1, "name": "a", "kind": "qemu", "status": "running",
@@ -223,7 +266,9 @@ class TestVmsTab(unittest.TestCase):
         page.set_remote_vms([row])
         self.assertTrue(page.available)
         self.assertEqual(page.model.rowCount(), 1)
-        self.assertRegex(page.model.index(0, 12).data(), r"^1 \w 01:01$")
+        self.assertRegex(page.model.index(0, 13).data(), r"^1 \w 01:01$")
+        page.set_remote_vms([dict(row, gpu="RTX 3060", passthrough_gpu="RTX 3060")])
+        self.assertRegex(page.model.index(0, 10).data(), r"^RTX 3060 \(\w+\)$")
         page.set_remote_vms(None)  # a server without Proxmox
         self.assertFalse(page.available)
         page.set_remote_vms([row])

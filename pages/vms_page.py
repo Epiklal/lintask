@@ -28,12 +28,14 @@ from widgets.resizable_table import ResizableRowsTableView
 from widgets.table_menu import install_table_menu
 
 COLUMNS = ["★", N_("Name"), N_("ID"), N_("Type"), N_("Status"), N_("CPU %"), N_("Cores"),
-           N_("Memory (MB)"), N_("Assigned (MB)"), N_("Memory %"), N_("GPU %"), N_("VRAM (MB)"),
-           N_("Uptime"), N_("Passed-through GPU")]
-_DEFAULT_COLUMN_WIDTHS = [28, 170, 50, 85, 90, 65, 55, 105, 120, 85, 65, 90, 90, 170]
-_COL_UPTIME = 12
-_COL_GPU = 13  # last: empty for most guests
-_HEATMAP_COLUMNS = {5: 100.0, 9: 100.0, 10: 100.0, 11: 4096.0}
+           N_("Memory (MB)"), N_("Assigned (MB)"), N_("Memory %"), N_("GPU"), N_("GPU %"),
+           N_("VRAM (MB)"), N_("Uptime")]
+_DEFAULT_COLUMN_WIDTHS = [28, 160, 50, 85, 90, 65, 55, 105, 120, 85, 250, 65, 90, 90]
+_COL_GPU = 10
+_COL_UPTIME = 13
+_HEATMAP_COLUMNS = {5: 100.0, 9: 100.0, 11: 100.0, 12: 4096.0}
+# Not "vms": widths saved under that key belong to an older column order.
+_WIDTHS_KEY = "vm_columns"
 _KINDS = {"qemu": N_("VM"), "lxc": N_("Container")}
 _STATUSES = {"running": N_("Running"), "stopped": N_("Stopped"), "paused": N_("Paused"),
              "suspended": N_("Suspended"), "unknown": N_("Unknown")}
@@ -75,8 +77,8 @@ class VmTableModel(QAbstractTableModel):
             5: row.cpu_percent if live else None,
             7: row.memory_mb if live else None,
             9: row.memory_percent if live else None,
-            10: row.gpu_percent if live else None,
-            11: row.gpu_vram_mb if live else None,
+            11: row.gpu_percent if live else None,
+            12: row.gpu_vram_mb if live else None,
         }
 
     def data(self, index: QModelIndex, role=Qt.DisplayRole):
@@ -97,9 +99,13 @@ class VmTableModel(QAbstractTableModel):
             ratio = min(value / _HEATMAP_COLUMNS[col], 1.0)
             return QColor(253, 165, 84, int(30 + ratio * 150)) if ratio > 0.05 else None
 
-        if role == Qt.ToolTipRole and col in (_COL_GPU, 10, 11) and row.passthrough_gpu:
-            return tr("Passed through to the VM: the guest drives this card, so its load "
-                      "can only be read inside the VM.")
+        if role == Qt.ToolTipRole and col in (_COL_GPU, 11, 12):
+            if row.passthrough_gpu:
+                return "\n".join(filter(None, (
+                    self._gpu_text(row) if col == _COL_GPU else "",
+                    tr("Passed through to the VM: the guest drives this card, so its load "
+                       "can only be read inside the VM."))))
+            return row.gpu or None if col == _COL_GPU else None
 
         if role == _SORT_ROLE:
             sort_keys = {
@@ -107,7 +113,7 @@ class VmTableModel(QAbstractTableModel):
                 1: (meta.get("custom_name") or row.name).lower(),
                 2: row.vmid, 3: row.kind, 4: row.status, 6: row.cores,
                 8: row.memory_max_mb, _COL_UPTIME: row.uptime_seconds,
-                _COL_GPU: row.passthrough_gpu.lower(),
+                _COL_GPU: self._gpu_text(row).lower(),
             }
             if col in sort_keys:
                 return sort_keys[col]
@@ -133,11 +139,17 @@ class VmTableModel(QAbstractTableModel):
         if col == 8:
             return round(row.memory_max_mb)
         if col == _COL_GPU:
-            return row.passthrough_gpu or ""
+            return self._gpu_text(row)
         if col == _COL_UPTIME:
             return format_uptime(row.uptime_seconds) if row.running else "–"
         value = self._values(row).get(col)
         return "–" if value is None else round(value, 1)
+
+    @staticmethod
+    def _gpu_text(row: VmRow) -> str:
+        if row.passthrough_gpu:
+            return tr("{name} (passed through)", name=row.passthrough_gpu)
+        return row.gpu
 
     def guest_at(self, row: int) -> VmRow | None:
         return self._rows[row] if 0 <= row < len(self._rows) else None
@@ -204,7 +216,7 @@ class VmsPage(QWidget):
         self.table.setIconSize(QSize(20, 20))
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.table.verticalHeader().setVisible(False)
-        saved_widths = self.settings.column_widths("vms")
+        saved_widths = self.settings.column_widths(_WIDTHS_KEY)
         widths = saved_widths if saved_widths and len(saved_widths) == len(COLUMNS) else _DEFAULT_COLUMN_WIDTHS
         for col, width in enumerate(widths):
             self.table.setColumnWidth(col, width)
@@ -315,7 +327,7 @@ class VmsPage(QWidget):
         self.favorite_btn.blockSignals(False)
 
     def _save_column_widths(self, *_args) -> None:
-        self.settings.set_column_widths("vms", [self.table.columnWidth(col) for col in range(len(COLUMNS))])
+        self.settings.set_column_widths(_WIDTHS_KEY, [self.table.columnWidth(col) for col in range(len(COLUMNS))])
 
     def _meta_for(self, name: str) -> dict:
         return self._meta.setdefault(name, {})

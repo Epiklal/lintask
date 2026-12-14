@@ -4,8 +4,10 @@ The list comes from `pvesh get /cluster/resources` (what the Proxmox web interfa
 pvestatd refreshes those numbers only every ~10 s, so CPU % is measured from the guest's
 cgroup instead, like the Processes tab measures processes. GPU use is found by matching the
 cgroup of every process that uses a GPU on the host (an LXC sharing the host's card, or a
-VM rendering through VirGL). A card passed through to a VM (hostpci) is driven by the
-guest; the host only knows which card that is, not how busy it is.
+VM rendering through VirGL). Which card a guest has comes from its configuration: the
+/dev/nvidiaN and /dev/dri devices handed into a container, the hostpci entries of a VM. A
+card passed through to a VM is driven by the guest; the host only knows which card that
+is, not how busy it is.
 """
 from __future__ import annotations
 
@@ -38,6 +40,7 @@ class VmRow:
     memory_percent: float
     uptime_seconds: int
     passthrough_gpu: str = ""  # name of a graphics card passed through to the VM
+    gpu: str = ""  # the guest's graphics cards: passed through, or shared with the host
     gpu_percent: float | None = None  # None: no GPU readout (or the card is passed through)
     gpu_vram_mb: float | None = None
 
@@ -55,6 +58,10 @@ _RESOURCES_MAX_AGE = 4.0  # pvestatd updates them every ~10 s anyway
 _RETRY_SECONDS = 5.0
 _CGROUP_ROOT = "/sys/fs/cgroup"
 _QEMU_CONFIG_DIR = "/etc/pve/qemu-server"
+_LXC_CONFIG_DIR = "/etc/pve/lxc"
+_NVIDIA_PROC_GPUS = "/proc/driver/nvidia/gpus"
+_DRM_CLASS = "/sys/class/drm"
+_GPU_DEVICE_RE = re.compile(r"/dev/(?:nvidia\d+|dri(?:/(?:card|renderD)\d+)?)")
 _PCI_MAPPING_FILE = "/etc/pve/mapping/pci.cfg"
 _PCI_DEVICES = "/sys/bus/pci/devices"
 _GUEST_CGROUP_RE = re.compile(r"^/(?:lxc/(\d+)(?:/|$)|qemu\.slice/(\d+)\.scope(?:/|$))")
@@ -115,6 +122,78 @@ def parse_hostpci(config_text: str) -> list[str]:
     return values
 
 
+def parse_lxc_gpu_devices(config_text: str) -> list[str]:
+    """GPU device nodes handed into a container: `devN: /dev/nvidia0,mode=0666` (also
+    `path=...`) and `lxc.mount.entry: /dev/dri dev/dri none bind,...`."""
+    paths = []
+    for line in _first_config_section(config_text):
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if re.fullmatch(r"dev\d+", key):
+            path = value.split(",")[0].strip().removeprefix("path=")
+        elif key == "lxc.mount.entry" and value:
+            path = value.split()[0]
+        else:
+            continue
+        path = path.rstrip("/")
+        if _GPU_DEVICE_RE.fullmatch(path) and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def _nvidia_addresses_by_minor() -> dict[int, str]:
+    """{N of /dev/nvidiaN: PCI address} from the NVIDIA driver's /proc files."""
+    addresses = {}
+    try:
+        entries = os.listdir(_NVIDIA_PROC_GPUS)
+    except OSError:
+        return addresses
+    for address in entries:
+        try:
+            with open(f"{_NVIDIA_PROC_GPUS}/{address}/information") as info:
+                for line in info:
+                    if line.startswith("Device Minor:"):
+                        addresses[int(line.split(":", 1)[1])] = address.lower()
+        except (OSError, ValueError):
+            continue
+    return addresses
+
+
+def _drm_address(node: str) -> str | None:
+    """PCI address behind /sys/class/drm/card0 or renderD128."""
+    try:
+        return os.path.basename(os.path.realpath(f"{_DRM_CLASS}/{node}/device")).lower() or None
+    except OSError:
+        return None
+
+
+def _drm_card_addresses() -> list[str]:
+    try:
+        nodes = sorted(node for node in os.listdir(_DRM_CLASS) if re.fullmatch(r"card\d+", node))
+    except OSError:
+        return []
+    return [address for address in map(_drm_address, nodes) if address]
+
+
+def gpu_addresses_of_devices(paths: list[str]) -> list[str]:
+    """PCI addresses of the cards behind /dev/nvidiaN and /dev/dri device nodes."""
+    nvidia = None
+    addresses = []
+    for path in paths:
+        if path.startswith("/dev/nvidia"):
+            if nvidia is None:
+                nvidia = _nvidia_addresses_by_minor()
+            found = [nvidia.get(int(path[len("/dev/nvidia"):]))]
+        elif path == "/dev/dri":
+            found = _drm_card_addresses()
+        else:
+            found = [_drm_address(path.rsplit("/", 1)[1])]
+        for address in found:
+            if address and address not in addresses:
+                addresses.append(address)
+    return addresses
+
+
 def parse_pci_mappings(text: str, node: str) -> dict[str, list[str]]:
     """{mapping name: PCI paths on this node} from /etc/pve/mapping/pci.cfg."""
     mappings: dict[str, list[str]] = {}
@@ -168,7 +247,7 @@ class VmWorker(StoppableWorker):
         self._resources: list[dict] = []
         self._resources_time = 0.0
         self._cpu_samples: dict[int, tuple[float, int]] = {}
-        self._passthrough_cache: dict[int, tuple[float, str]] = {}
+        self._gpu_cache: dict[int, tuple[tuple[str, float], tuple[str, bool]]] = {}
         self._gpu_names: dict[str, str] = {}
 
     def available(self) -> bool:
@@ -254,11 +333,15 @@ class VmWorker(StoppableWorker):
             cpu_percent = self._cpu_percent(vmid, kind, cores, now) if running else None
             if cpu_percent is None:
                 cpu_percent = float(entry.get("cpu") or 0) * 100 if running else 0.0
-            passthrough = self._passthrough_gpu(vmid) if kind == "qemu" else ""
+            gpu_name, passed_through = self._guest_gpus(vmid, kind)
             gpu_percent = gpu_vram_mb = None
-            if running and has_gpu_backend and not passthrough:
+            if running and has_gpu_backend and not passed_through:
                 gpu_percent, gpu_vram_mb = gpu_by_guest.get(vmid, [0.0, 0.0])
                 gpu_percent = min(gpu_percent, 100.0)
+                if not gpu_name and (gpu_percent or gpu_vram_mb):
+                    # A privileged container that sees all devices: on a host with one
+                    # card it can only be that one.
+                    gpu_name = self._host_gpu_name()
             rows.append(VmRow(
                 vmid=vmid,
                 name=str(entry.get("name") or vmid),
@@ -271,7 +354,8 @@ class VmWorker(StoppableWorker):
                 memory_max_mb=memory_max_mb,
                 memory_percent=memory_mb / memory_max_mb * 100 if memory_max_mb else 0.0,
                 uptime_seconds=int(entry.get("uptime") or 0) if running else 0,
-                passthrough_gpu=passthrough,
+                passthrough_gpu=gpu_name if passed_through else "",
+                gpu=gpu_name,
                 gpu_percent=gpu_percent,
                 gpu_vram_mb=gpu_vram_mb,
             ))
@@ -295,22 +379,41 @@ class VmWorker(StoppableWorker):
             return None
         return (usage - previous[1]) / (elapsed_usec * cores) * 100
 
-    def _passthrough_gpu(self, vmid: int) -> str:
-        """Names of the graphics cards in the VM's hostpci entries, "" when it has none."""
-        path = f"{_QEMU_CONFIG_DIR}/{vmid}.conf"
+    def _guest_gpus(self, vmid: int, kind: str) -> tuple[str, bool]:
+        """(names of the guest's graphics cards, whether they are passed through), from its
+        configuration; ("", False) when it has none."""
+        directory = _LXC_CONFIG_DIR if kind == "lxc" else _QEMU_CONFIG_DIR
+        path = f"{directory}/{vmid}.conf"
         try:
             mtime = os.stat(path).st_mtime
         except OSError:
-            return ""
-        cached = self._passthrough_cache.get(vmid)
-        if cached and cached[0] == mtime:
+            return "", False
+        cached = self._gpu_cache.get(vmid)
+        if cached and cached[0] == (kind, mtime):
             return cached[1]
         try:
             with open(path, encoding="utf-8", errors="replace") as config:
-                values = parse_hostpci(config.read())
+                text = config.read()
         except OSError:
-            values = []
+            text = ""
+        if kind == "lxc":
+            addresses = gpu_addresses_of_devices(parse_lxc_gpu_devices(text))
+            passed_through = False
+        else:
+            addresses = [address for address in self._hostpci_addresses(parse_hostpci(text))
+                         if _is_display_device(address)]
+            passed_through = bool(addresses)
         names = []
+        for address in addresses:
+            name = self._gpu_name(address)
+            if name not in names:
+                names.append(name)
+        result = (", ".join(names), passed_through)
+        self._gpu_cache[vmid] = ((kind, mtime), result)
+        return result
+
+    def _hostpci_addresses(self, values: list[str]) -> list[str]:
+        addresses = []
         mappings = None
         for value in values:
             first = value.split(",")[0].strip()
@@ -325,14 +428,13 @@ class VmWorker(StoppableWorker):
             else:
                 device_ids = first.removeprefix("host=").split(";")
             for device_id in device_ids:
-                for address in _pci_addresses(device_id):
-                    if _is_display_device(address):
-                        name = self._gpu_name(address)
-                        if name not in names:
-                            names.append(name)
-        result = ", ".join(names)
-        self._passthrough_cache[vmid] = (mtime, result)
-        return result
+                addresses.extend(_pci_addresses(device_id))
+        return addresses
+
+    def _host_gpu_name(self) -> str:
+        """The host's only graphics card, "" when it has none or several."""
+        addresses = set(_nvidia_addresses_by_minor().values()) | set(_drm_card_addresses())
+        return self._gpu_name(addresses.pop()) if len(addresses) == 1 else ""
 
     def _gpu_name(self, address: str) -> str:
         if address not in self._gpu_names:

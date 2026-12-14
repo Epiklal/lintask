@@ -285,7 +285,7 @@ GERMAN = {
     "Paused": "Pausiert",
     "Suspended": "Ruhezustand",
     "Assigned (MB)": "Zugewiesen (MB)",
-    "Passed-through GPU": "Durchgereichte GPU",
+    "{name} (passed through)": "{name} (durchgereicht)",
     "{days} d {clock}": "{days} T {clock}",
     "Passed through to the VM: the guest drives this card, so its load can only be read inside the VM.":
         "An die VM durchgereicht: Der Gast steuert diese Karte, ihre Auslastung lässt sich nur in der VM ablesen.",
