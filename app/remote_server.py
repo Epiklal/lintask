@@ -434,6 +434,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
         system_snapshot,
     )
     from app.hardware_setup import hardware_readable
+    from app.vm_info import VmWorker
     from app.memory_info import parse_dmi_memory, read_meminfo, read_swaps
     from pages.services_page import ServiceListWorker
     from pages.benchmarks_page import BenchmarkWorker
@@ -444,6 +445,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
     MonitoringHandler.snapshot = system_snapshot
     process_worker = ProcessWorker()
     docker_worker = DockerWorker()
+    vm_worker = VmWorker()
     service_worker = ServiceListWorker()
     cpu_power_monitor = CpuPowerMonitor()
     ccd_power_monitor = CcdPowerMonitor()
@@ -469,6 +471,8 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
                 key: row.pop(key) for key in _NEWER_PROCESS_FIELDS
             }
         docker_rows, docker_error = docker_worker._collect_rows()
+        # None: no Proxmox host, so the client hides its VMs tab.
+        vm_rows, vm_error = vm_worker._collect_rows() if vm_worker.available() else (None, "")
         gpus = poll_gpus(gpu_monitors)
         cpu_power = cpu_power_monitor.poll_watts()
         cpu_power_reason = cpu_power_monitor.unavailable_reason()
@@ -498,6 +502,8 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
             "services": service_worker._fetch(),
             "docker": [asdict(row) for row in docker_rows],
             "docker_error": docker_error,
+            "vms": None if vm_rows is None else [asdict(row) for row in vm_rows],
+            "vms_error": vm_error,
             "autostart": [asdict(entry) for entry in list_autostart_entries()],
             "disks": disks,
             "disk_io": {disk["device"]: io_counters[disk["device"]]

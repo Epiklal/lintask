@@ -323,6 +323,19 @@ class Settings:
     def set_docker_meta(self, meta: dict) -> None:
         self._store.setValue("docker_meta", json.dumps(meta))
 
+    @property
+    def vm_meta(self) -> dict:
+        """Per-guest UI metadata of the VMs tab, like docker_meta, keyed by the guest's name."""
+        raw = self._store.value("vm_meta", "{}", type=str)
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def set_vm_meta(self, meta: dict) -> None:
+        self._store.setValue("vm_meta", json.dumps(meta))
+
     def column_widths(self, table_key: str) -> list[int] | None:
         """Saved column widths for a table (e.g. "processes"), or None if never set."""
         raw = self._store.value(f"column_widths_{table_key}", "", type=str)

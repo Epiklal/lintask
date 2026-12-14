@@ -139,7 +139,8 @@ are example data.
 - **Right-click menus** on every table and on the performance page, as on Windows: the
   actions of the page's buttons plus *Copy* and *Copy all* (pastes into a spreadsheet).
 - **Sensors**, **systemd services**, **Docker containers** (start/stop/restart/remove,
-  favorites, custom names and pictures) and **autostart entries** (enable/disable).
+  favorites, custom names and pictures), **Proxmox VE virtual machines and LXC containers**
+  (with the GPU use of each guest) and **autostart entries** (enable/disable).
 - **Benchmarks** for CPU, memory, GPU and disk using established Linux tools.
 - **Two designs** (Windows 10 / Windows 11) and **11 color schemes**, looking like the
   Windows Task Manager down to hover, selection and buttons.
@@ -975,6 +976,22 @@ list. Search by name.
 Requires the `docker` CLI and permission to use it (e.g. membership in the `docker`
 group).
 
+### VMs (Proxmox VE)
+
+Only shown on a Proxmox VE host, or while the remote server is one. Lists the virtual
+machines and LXC containers of the node with ID, type, status, CPU % (of the guest's
+own cores, as in the Proxmox web interface), cores, memory, assigned memory, memory %,
+GPU %, GPU memory and uptime. Search by name; **★ Favorite**, **Choose image...** and
+**Rename...** work as on the Docker tab.
+
+- The list comes from `pvesh get /cluster/resources` (which needs root, so run the
+  server as root on the host). CPU % is measured live from the guest's cgroup.
+- **GPU**: a container sharing the host's graphics card (`/dev/nvidia*` or `/dev/dri`
+  passed into an LXC) shows the GPU use of its processes, found by their cgroup.
+- A card **passed through** to a VM (`hostpciN`, also through a PCI resource mapping)
+  appears by name in *Passed-through GPU*. The guest's driver owns that card, so its
+  load can only be read inside the VM.
+
 ### Autostart
 
 All XDG autostart entries of your user (`~/.config/autostart`) and of the system
@@ -1256,7 +1273,8 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 The snapshot contains `version`, `timestamp`, `hostname`, `system` (CPU, memory,
 network, uptime), `cpu_model`, `gpu`, `processes`, `sensors`, `services`, `docker`,
-`docker_error`, `autostart` and `disks`.
+`docker_error`, `vms` (`null` on a host without Proxmox VE), `vms_error`, `autostart` and
+`disks`.
 
 The history contains `seconds`, `step` (seconds per row), `now`, `columns` and `rows`, at
 most about 720 rows, oldest first. Each row starts with the time, followed by the average
@@ -1413,6 +1431,7 @@ Project layout:
 | `app/main_window.py` | Main window, menus, Windows 10 / 11 stylesheets |
 | `app/themes.py` | Color schemes; a new scheme only needs a few base colors plus five chart colors |
 | `app/system_info.py` | All data collection (processes, hardware, disks, GPU, Docker, autostart) |
+| `app/vm_info.py` | Proxmox VE guests for the VMs tab: list, live CPU, GPU use by cgroup, passed-through cards |
 | `app/remote_server.py`, `app/remote_client.py` | Server mode and its client |
 | `app/history.py` | History: SQLite store, sampling and recording, free of Qt |
 | `app/smart_info.py` | SMART: what is read from smartctl's answer and how it is rated, free of Qt |
