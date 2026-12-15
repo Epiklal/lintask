@@ -2547,20 +2547,51 @@ class DockerWorker(StoppableWorker):
         return pids
 
 
-def docker_container_action(container_id: str, action: str) -> tuple[bool, str]:
-    """Run a docker lifecycle action ('start', 'stop', 'restart' or 'rm') on a container."""
+# `docker stop` waits 10 s for the container before it kills it, `restart` does that and starts it
+# again; a slow daemon adds more. The call runs in DockerActionWorker, so a generous limit is fine.
+_DOCKER_ACTION_TIMEOUT = 60
+
+
+def docker_container_action(container_id: str, action: str, run_command=None) -> tuple[bool, str]:
+    """Run a docker lifecycle action ('start', 'stop', 'restart' or 'rm') on a container.
+
+    Takes seconds (`docker stop` waits for the container), so never call it on the UI
+    thread: DockerActionWorker runs it and passes its interruptible run_command."""
     docker = shutil.which("docker")
     if not docker:
         return False, N_("Docker is not installed.")
     cmd = [docker, "rm", "-f", container_id] if action == "rm" else [docker, action, container_id]
     try:
-        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=15)
+        if run_command is None:
+            subprocess.run(cmd, check=True, capture_output=True, text=True,
+                           timeout=_DOCKER_ACTION_TIMEOUT)
+        else:
+            run_command(cmd, timeout=_DOCKER_ACTION_TIMEOUT, check=True)
         return True, ""
     except subprocess.CalledProcessError as exc:
         return False, (exc.stderr or str(exc)).strip()
     except (subprocess.TimeoutExpired, OSError) as exc:
         return False, str(exc)
 
+
+
+class DockerActionWorker(StoppableWorker):
+    """Runs one docker_container_action off the UI thread and reports it in `done`
+    (action, ok, error). stop() only ends the docker CLI; the daemon finishes the action."""
+
+    done = Signal(str, bool, str)
+
+    def __init__(self, container_id: str, action: str, parent=None):
+        super().__init__(parent)
+        self._container_id = container_id
+        self._action = action
+
+    def run(self) -> None:
+        try:
+            ok, error = docker_container_action(self._container_id, self._action, self._run_command)
+        except WorkerStopped:
+            return
+        self.done.emit(self._action, ok, error)
 
 def kill_processes(pids: list[int]) -> tuple[bool, str]:
     """End the given processes together with all their child processes.

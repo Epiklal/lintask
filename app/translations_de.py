@@ -207,6 +207,7 @@ GERMAN = {
     "Search autostart entries...": "Autostart-Einträge suchen...",
     "Autostart could not be changed:\n{error}": "Autostart konnte nicht geändert werden:\n{error}",
     "In remote mode this list shows the server's data. Actions would run on this PC and are therefore locked.": "Im Remote-Modus zeigt diese Liste Daten des Servers. Aktionen würden auf diesem PC ausgeführt und sind deshalb gesperrt.",
+    "Docker is still carrying out the last action.": "Docker führt die letzte Aktion noch aus.",
     "Error": "Fehler",
     "Stopped": "Angehalten",
     "Ended": "Beendet",

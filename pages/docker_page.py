@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 
 from app.i18n import N_, tr
 from app.settings import Settings
-from app.system_info import DockerContainerRow, DockerWorker, docker_container_action
+from app.system_info import DockerActionWorker, DockerContainerRow, DockerWorker
 from widgets.resizable_table import ResizableRowsTableView
 from widgets.table_menu import install_table_menu
 
@@ -35,6 +35,7 @@ _IMAGE_FILTER = N_("Images (*.png *.jpg *.jpeg *.bmp *.svg *.ico);;All files (*)
 
 
 _REMOTE_ACTION_HINT = N_("In remote mode this list shows the server's data. Actions would run on this PC and are therefore locked.")
+_BUSY_HINT = N_("Docker is still carrying out the last action.")
 
 class DockerTableModel(QAbstractTableModel):
     def __init__(self, parent=None):
@@ -207,6 +208,7 @@ class DockerPage(QWidget):
 
         self._interval = 2.0
         self.worker: DockerWorker | None = None
+        self._action_worker: DockerActionWorker | None = None
         self._remote_rows = None
         self._start_worker()
 
@@ -273,14 +275,17 @@ class DockerPage(QWidget):
         # Icon / name / favourite are local metadata and stay usable in remote mode;
         # lifecycle actions would hit the local Docker daemon, not the server's.
         remote = self._remote_rows is not None
+        # One lifecycle action at a time: `docker stop` takes up to 10 s in the background.
+        free = not remote and self._action_worker is None
         for btn in (self.icon_btn, self.rename_btn, self.favorite_btn):
             btn.setEnabled(has_selection)
-        self.restart_btn.setEnabled(has_selection and not remote)
-        self.remove_btn.setEnabled(has_selection and not remote)
-        self.start_btn.setEnabled(bool(container) and not container.running and not remote)
-        self.stop_btn.setEnabled(bool(container) and container.running and not remote)
+        self.restart_btn.setEnabled(has_selection and free)
+        self.remove_btn.setEnabled(has_selection and free)
+        self.start_btn.setEnabled(bool(container) and not container.running and free)
+        self.stop_btn.setEnabled(bool(container) and container.running and free)
+        hint = tr(_REMOTE_ACTION_HINT) if remote else (tr(_BUSY_HINT) if not free else "")
         for btn in (self.restart_btn, self.remove_btn, self.start_btn, self.stop_btn):
-            btn.setToolTip(tr(_REMOTE_ACTION_HINT) if remote else "")
+            btn.setToolTip(hint)
         self.favorite_btn.blockSignals(True)
         self.favorite_btn.setChecked(
             bool(self._meta.get(container.name, {}).get("favorite")) if container else False
@@ -344,11 +349,30 @@ class DockerPage(QWidget):
             )
             if confirm != QMessageBox.Yes:
                 return
-        ok, error = docker_container_action(container.id, action)
+        if self._action_worker is not None:
+            return
+        # In a thread: `docker stop` blocks for up to 10 s, on the UI thread the window froze
+        # and the desktop offered to kill Lintask as not responding.
+        worker = self._action_worker = DockerActionWorker(container.id, action, parent=self)
+        worker.done.connect(self._on_action_done)
+        worker.finished.connect(lambda: self._on_action_finished(worker))
+        worker.start()
+        self._on_selection_changed()
+
+    def _on_action_done(self, _action: str, ok: bool, error: str) -> None:
         if not ok:
             QMessageBox.warning(self, tr("Error"), tr("Action failed:\n{error}", error=tr(error)))
 
+    def _on_action_finished(self, worker: DockerActionWorker) -> None:
+        if self._action_worker is worker:
+            self._action_worker = None
+            self._on_selection_changed()
+        worker.deleteLater()
+
     def shutdown(self) -> None:
+        if self._action_worker is not None:
+            self._action_worker.stop()
+            self._action_worker = None
         if self.worker is not None:
             self.worker.stop()
             self.worker.deleteLater()
