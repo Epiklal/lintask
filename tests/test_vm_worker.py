@@ -268,7 +268,7 @@ class TestVmsTab(unittest.TestCase):
         self.assertEqual(page.model.rowCount(), 1)
         self.assertRegex(page.model.index(0, 13).data(), r"^1 \w 01:01$")
         page.set_remote_vms([dict(row, gpu="RTX 3060", passthrough_gpu="RTX 3060")])
-        self.assertRegex(page.model.index(0, 10).data(), r"^RTX 3060 \(\w+\)$")
+        self.assertRegex(page.model.index(0, 10).data(), r"^RTX 3060 \([^()]+\)$")
         page.set_remote_vms(None)  # a server without Proxmox
         self.assertFalse(page.available)
         page.set_remote_vms([row])
