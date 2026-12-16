@@ -5,7 +5,7 @@
 #     sudo zypper install ./dist/lintask-*.noarch.rpm   (openSUSE)
 # PySide6 and psutil come as system packages, so no venv is needed.
 
-%{!?pkg_version: %global pkg_version 1.3.5}
+%{!?pkg_version: %global pkg_version 1.3.6}
 
 Name:           lintask
 Version:        %{pkg_version}
@@ -130,6 +130,15 @@ fi
 %config(noreplace) %attr(600,root,root) %{_sysconfdir}/default/%{name}-server
 
 %changelog
+* Wed Dec 16 2026 Epiklal <https://github.com/Epiklal> - 1.3.6-1
+- Docker: Start, Stop, Restart and Remove run in the background; stopping a
+  container no longer freezes the window for up to 10 seconds.
+- New VMs tab for Proxmox VE hosts: VMs and LXC containers with CPU, memory,
+  uptime, GPU use and the graphics card of every guest.
+- Several remote servers can be saved and switched between.
+- Performance: a "SMART details" fold shows every SMART value of a disk and
+  how the values developed.
+
 * Thu Dec 10 2026 Epiklal <https://github.com/Epiklal> - 1.3.5-1
 - Processes: the list no longer scrolls back to the selected process on every
   refresh; a click on the selected row, on the empty area or Escape deselects.
