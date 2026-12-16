@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import math
 import re
+import sqlite3
 from collections import deque
 
 import psutil
@@ -42,10 +43,12 @@ from app.i18n import N_, format_decimal, tr
 from app.live_history import LiveHistory
 from app.memory_info import memory_summary_rows, overview_from_remote
 from app.remote_client import RemoteSnapshotWorker
+from app.smart_info import clean as clean_smart, history_key
 from app.themes import WIN10_CHART_COLORS
 from widgets.fit_widgets import CurrentPageStack, ElidedLabel, WrappingLabel
 from widgets.live_chart import LiveChart
 from widgets.resource_tile import ResourceTile
+from widgets.smart_details import SmartDetails
 
 _AXIS_LABELS = {"cpu": N_("% Utilization"), "memory": N_("Memory usage"),
                 "disk": N_("Active time"), "network": N_("Throughput"),
@@ -83,6 +86,9 @@ _GPU_DEFAULT_METRIC_ORDER = [
 _STATS_SIDE_SPACING = 28
 _STATS_STACKED_SPACING = 10
 _STATS_FLIP_MARGIN = 16
+# With the SMART details unfolded the page scrolls, and the graph above them keeps this
+# height instead of shrinking to a stripe.
+_GRAPH_HEIGHT_ABOVE_DETAILS = 200
 
 # Older servers send these German engine names.
 _LEGACY_GPU_ENGINES = {
@@ -469,7 +475,9 @@ class StatsPanel(QWidget):
 class PerformancePage(QWidget):
     remoteSnapshotReady = Signal(object)
     def __init__(self, smart_sudo_enabled: bool = False, memory_view: QWidget | None = None,
-                 settings=None, live_history: LiveHistory | None = None, parent=None):
+                 settings=None, live_history: LiveHistory | None = None, history=None,
+                 parent=None):
+        """`history` is the HistoryService that also keeps the SMART readings."""
         super().__init__(parent)
 
         # The graphs' buffers outlive this page: freed in the panel, rebuilt on a language
@@ -477,6 +485,8 @@ class PerformancePage(QWidget):
         self._live = live_history or LiveHistory()
         self._memory_view = memory_view
         self._settings = settings
+        self._history_service = history
+        self._remote_connection: tuple | None = None
         self._dark = False
         self._chart_bg: str | None = None
         self._chart_colors: dict[str, str] = dict(WIN10_CHART_COLORS)
@@ -644,6 +654,10 @@ class PerformancePage(QWidget):
         self.chart_stack.addWidget(self.ccds_widget)
 
         self.detail_info = StatsPanel()
+        # Below a disk's values: everything else SMART knows, folded up until asked for.
+        self.smart_details = SmartDetails(settings, history)
+        self.smart_details.hide()
+        self.smart_details.expandedChanged.connect(self._fit_graph_to_smart_details)
 
         detail_layout = QVBoxLayout()
         detail_layout.setContentsMargins(14, 8, 14, 10)
@@ -663,6 +677,7 @@ class PerformancePage(QWidget):
             self.detail_stack.addWidget(memory_view)
         detail_layout.addWidget(self.detail_stack, stretch=1)
         detail_layout.addWidget(self.detail_info)
+        detail_layout.addWidget(self.smart_details)
         detail_container = QFrame()
         detail_container.setLayout(detail_layout)
         # Only the details scroll, and only in a very small window. When the whole page
@@ -1089,6 +1104,33 @@ class PerformancePage(QWidget):
         self.core_toggle_btn.setVisible(key == "cpu")
         self.detail_stack.setCurrentIndex(1 if key == "memory" and self._memory_view else 0)
         self._update_chart_stack()
+        self._update_smart_details()
+
+    def _update_smart_details(self) -> None:
+        """Hands the selected disk and its newest SMART reading to the fold below."""
+        disks = self._shown_disks()
+        index = self._disk_keys.index(self._selected) if self._selected in self._disk_keys else -1
+        if not 0 <= index < len(disks):
+            self.smart_details.hide()
+            self._fit_graph_to_smart_details()
+            return
+        device = disks[index].get("device", "")
+        if self._remote_disks() is not None:
+            # Read and recorded by the server, like everything else about its disks.
+            smart = disks[index].get("smart")
+            setup_missing = (self._remote_snapshot or {}).get("hardware_ready") is False
+            self.smart_details.set_disk(
+                device, smart if isinstance(smart, dict) else {}, self._remote_connection,
+                tr("SMART needs the hardware setup on the server: the button in its settings "
+                   "or \"lintask --setup-hardware\"") if setup_missing else "")
+        else:
+            self.smart_details.set_disk(device, self._smart_disk_stats.get(device, {}))
+        self.smart_details.show()
+        self._fit_graph_to_smart_details()
+
+    def _fit_graph_to_smart_details(self, _expanded: bool = False) -> None:
+        unfolded = not self.smart_details.isHidden() and self.smart_details.expanded
+        self.detail_stack.setMinimumHeight(_GRAPH_HEIGHT_ABOVE_DETAILS if unfolded else 0)
 
     def _update_axis_max(self) -> None:
         if self._selected == "network":
@@ -1152,6 +1194,7 @@ class PerformancePage(QWidget):
 
     def set_remote_connection(self, enabled: bool, host: str, port: int, token: str) -> None:
         self._remote_enabled = enabled
+        self._remote_connection = (host, port, token) if enabled else None
         if self._remote_worker is not None:
             self._remote_worker.stop()
             self._remote_worker.deleteLater()
@@ -1171,6 +1214,14 @@ class PerformancePage(QWidget):
 
     def _on_smart_disk_snapshot_ready(self, stats: dict[str, dict]) -> None:
         self._smart_disk_stats = stats
+        service = self._history_service
+        if service is None or service.store is None or not service.recording:
+            return
+        for device, reading in stats.items():
+            try:
+                service.store.record_smart(history_key(device, reading), reading)
+            except sqlite3.Error:
+                return  # e.g. a full disk; the next reading may fit again
 
     def set_smart_sudo_enabled(self, enabled: bool) -> None:
         if enabled == self._smart_sudo_enabled:
@@ -1338,6 +1389,7 @@ class PerformancePage(QWidget):
         _value, text = values.get(self._selected, (None, ""))
         if text:
             self.detail_info.set_text(text)
+        self._update_smart_details()
         self._update_axis_max()
         self.detail_chart.advance_grid()
         self.detail_chart.update()
@@ -1352,7 +1404,8 @@ class PerformancePage(QWidget):
             active_percent, read_rate, write_rate = self._live.disk_rates(
                 f"remote:{device}", io_now, elapsed)
             used_bytes, total_bytes = disk.get("used_bytes") or 0, disk.get("total_bytes") or 0
-            smart = disk.get("smart") or {}
+            # Checked, because a server may send anything in place of the numbers.
+            smart = clean_smart(disk.get("smart"))
         else:
             io_now = disk_io_counters_per_device().get(device)
             active_percent, read_rate, write_rate = self._live.disk_rates(device, io_now, elapsed)
@@ -1364,7 +1417,9 @@ class PerformancePage(QWidget):
         info = disk.get("interface", "")
         kind = disk.get("kind", "")
         subtitle = ", ".join(p for p in (info, kind) if p)
-        temperature = smart.get("temp_c", disk.get("temp_c"))
+        temperature = smart.get("temp_c")
+        if temperature is None:  # SMART without a temperature: the kernel's sensor
+            temperature = disk.get("temp_c")
         read_total = smart.get("read_bytes_total")
         write_total = smart.get("write_bytes_total")
         read_total_text = f"{read_total / (1024 ** 4):.2f} TB" if read_total is not None else tr("Not available")
@@ -1523,6 +1578,7 @@ class PerformancePage(QWidget):
         if self._smart_worker is not None:
             self._smart_worker.stop()
             self._smart_worker.deleteLater()
+        self.smart_details.shutdown()
         if self._remote_worker is not None:
             self._remote_worker.stop()
             self._remote_worker.deleteLater()
@@ -1545,6 +1601,7 @@ class PerformancePage(QWidget):
         for slot in [*self._gpu_slots, self.gpu_vram_slot, self.gpu_shared_slot]:
             slot.chart.set_line_color(self._color_for("gpu"))
             slot.chart.set_theme(dark, chart_background)
+        self.smart_details.set_theme(dark, chart_background, self._chart_colors)
 
     def set_refresh_interval(self, milliseconds: int) -> None:
         self.timer.setInterval(milliseconds)

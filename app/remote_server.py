@@ -20,8 +20,9 @@ from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from app.discovery import DiscoveryResponder
-from app.history import HistoryService, parse_range_query
+from app.history import HistoryService, parse_range_query, parse_smart_query
 from app.i18n import N_, language_override, tr
+from app.smart_info import history_key
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8765
@@ -164,6 +165,9 @@ class HardwareCache:
         self._is_ready = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # Called with (history key, reading) for each disk that could be read; set by
+        # whoever records the SMART history.
+        self.on_reading = None
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="lintask-hardware", daemon=True)
@@ -190,6 +194,12 @@ class HardwareCache:
             self._smart = smart
             self._dmi_text = dmi_text
             self._is_ready = is_ready
+        if self.on_reading is not None:
+            for device, reading in smart.items():
+                try:
+                    self.on_reading(history_key(device, reading), reading)
+                except Exception:  # noqa: BLE001 - a full disk must not end the thread
+                    traceback.print_exc()
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -204,8 +214,19 @@ class HardwareCache:
             return self._is_ready
 
     def smart(self, device: str) -> dict:
+        """The reading as it is sent to clients: without the serial number, which only
+        files the history on this computer."""
         with self._lock:
-            return dict(self._smart.get(device) or {})
+            reading = dict(self._smart.get(device) or {})
+        reading.pop("serial", None)
+        return reading
+
+    def history_key(self, device: str) -> str | None:
+        """What the SMART history files this disk under; None for an unknown device."""
+        with self._lock:
+            if device not in self._devices:
+                return None
+            return history_key(device, self._smart.get(device) or {})
 
     @property
     def dmi_text(self) -> str | None:
@@ -235,6 +256,8 @@ class MonitoringHandler(BaseHTTPRequestHandler):
     token: str | None
     benchmark: object
     history: object = None
+    # Device name -> the key its SMART history is filed under (HardwareCache.history_key).
+    smart_key: object = None
     # The token is an access code: case, dashes and spaces of what is sent don't count.
     accept_codes = False
     # Slow or idle clients can't hold a server thread forever.
@@ -270,10 +293,36 @@ class MonitoringHandler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self._send_json({"error": N_("Could not read the history")}, 500)
 
+    def _send_smart_history(self, query: str) -> None:
+        if not self._authorized():
+            self._send_json({"error": "unauthorized"}, 401)
+            return
+        store, smart_key = type(self).history, type(self).smart_key
+        if store is None or smart_key is None:
+            self._send_json({"error": N_("This server does not record a history")}, 503)
+            return
+        try:
+            device, seconds = parse_smart_query(query)
+        except ValueError:
+            self._send_json({"error": N_("Invalid history range")}, 400)
+            return
+        key = smart_key(device)
+        if key is None:
+            self._send_json({"error": N_("The server does not know this disk")}, 400)
+            return
+        try:
+            self._send_json(store.query_smart(key, seconds))
+        except sqlite3.Error:
+            traceback.print_exc()
+            self._send_json({"error": N_("Could not read the history")}, 500)
+
     def do_GET(self) -> None:  # noqa: N802 (HTTP handler override)
         path, _, query = self.path.partition("?")
         if path == "/api/v1/history":
             self._send_history(query)
+            return
+        if path == "/api/v1/smart-history":
+            self._send_smart_history(query)
             return
         if self.path != "/api/v1/snapshot":
             self._send_json({"error": "not found"}, 404)
@@ -385,6 +434,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
         system_snapshot,
     )
     from app.hardware_setup import hardware_readable
+    from app.vm_info import VmWorker
     from app.memory_info import parse_dmi_memory, read_meminfo, read_swaps
     from pages.services_page import ServiceListWorker
     from pages.benchmarks_page import BenchmarkWorker
@@ -395,6 +445,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
     MonitoringHandler.snapshot = system_snapshot
     process_worker = ProcessWorker()
     docker_worker = DockerWorker()
+    vm_worker = VmWorker()
     service_worker = ServiceListWorker()
     cpu_power_monitor = CpuPowerMonitor()
     ccd_power_monitor = CcdPowerMonitor()
@@ -404,7 +455,6 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
         read_dmi=read_dmi_memory,
         ready=hardware_readable,
     )
-    hardware.start()
 
     def memory_hardware() -> dict | None:
         parsed = parse_dmi_memory(hardware.dmi_text) if hardware.dmi_text else None
@@ -421,6 +471,8 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
                 key: row.pop(key) for key in _NEWER_PROCESS_FIELDS
             }
         docker_rows, docker_error = docker_worker._collect_rows()
+        # None: no Proxmox host, so the client hides its VMs tab.
+        vm_rows, vm_error = vm_worker._collect_rows() if vm_worker.available() else (None, "")
         gpus = poll_gpus(gpu_monitors)
         cpu_power = cpu_power_monitor.poll_watts()
         cpu_power_reason = cpu_power_monitor.unavailable_reason()
@@ -450,6 +502,8 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
             "services": service_worker._fetch(),
             "docker": [asdict(row) for row in docker_rows],
             "docker_error": docker_error,
+            "vms": None if vm_rows is None else [asdict(row) for row in vm_rows],
+            "vms_error": vm_error,
             "autostart": [asdict(entry) for entry in list_autostart_entries()],
             "disks": disks,
             "disk_io": {disk["device"]: io_counters[disk["device"]]
@@ -479,6 +533,10 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
     # The window records the history itself, its server only reads the same file.
     history = HistoryService(recording=not managed) if record_history else None
     MonitoringHandler.history = history.store if history else None
+    MonitoringHandler.smart_key = hardware.history_key
+    if history and history.store is not None and not managed:
+        hardware.on_reading = history.store.record_smart
+    hardware.start()
     responder = _start_discovery(host, port) if discovery else None
     display_host = host if host not in ("0.0.0.0", "::") else local_ip()
     print(tr("Lintask server running on http://{host}:{port}", host=display_host, port=port), flush=True)

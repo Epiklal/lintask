@@ -34,6 +34,7 @@ from app import login_autostart, tray, window_on_top
 from pages.autostart_page import AutostartPage
 from pages.benchmarks_page import BenchmarksPage
 from pages.docker_page import DockerPage
+from pages.vms_page import VmsPage
 from pages.history_page import HistoryPage
 from pages.memory_page import MemoryPage
 from pages.performance_page import PerformancePage
@@ -621,7 +622,7 @@ def _is_dark(color: str) -> bool:
 
 # (icon, page title) per main tab, used by the Windows 11 navigation pane.
 _NAV_ICONS = ["processes", "performance", "history", "sensors", "services", "docker",
-              "autostart", "benchmarks", "settings"]
+              "vms", "autostart", "benchmarks", "settings"]
 
 
 _DEFAULT_WIDTH, _DEFAULT_HEIGHT = 1000, 700
@@ -827,7 +828,7 @@ QPushButton:checked {{
 # Everything _build_ui creates that holds data; dropped while Lintask sits in the panel.
 _UI_ATTRIBUTES = (
     "tabs", "processes_page", "memory_page", "performance_page", "history_page",
-    "sensors_page", "services_page", "docker_page", "autostart_page", "benchmarks_page",
+    "sensors_page", "services_page", "docker_page", "vms_page", "autostart_page", "benchmarks_page",
     "settings_page", "page_frames", "status_label",
 )
 
@@ -886,13 +887,14 @@ class MainWindow(QMainWindow):
         self.memory_page = MemoryPage(self.settings, live_history=self.live_history)
         self.performance_page = PerformancePage(
             self.settings.smart_sudo_enabled, memory_view=self.memory_page,
-            settings=self.settings, live_history=self.live_history,
+            settings=self.settings, live_history=self.live_history, history=self.history,
         )
         self.processes_page.set_local_ram_speed(self.performance_page.ram_speed_mhz)
         self.history_page = HistoryPage(self.settings, self.history)
         self.sensors_page = SensorsPage()
         self.services_page = ServicesPage()
         self.docker_page = DockerPage(self.settings)
+        self.vms_page = VmsPage(self.settings)
         self.autostart_page = AutostartPage(self.settings)
         self.benchmarks_page = BenchmarksPage()
         self.settings_page = SettingsPage(self.settings)
@@ -910,6 +912,7 @@ class MainWindow(QMainWindow):
             ("sensors", self.sensors_page, tr("Sensors"), None),
             ("services", self.services_page, tr("Services"), None),
             ("docker", self.docker_page, "Docker", None),
+            ("vms", self.vms_page, tr("VMs"), None),
             ("autostart", self.autostart_page, tr("Autostart"), None),
             ("benchmarks", self.benchmarks_page, tr("Benchmarks"), None),
             ("settings", self.settings_page, tr("Settings"), None),
@@ -924,6 +927,9 @@ class MainWindow(QMainWindow):
             self.tabs.addTab(frame, title)
         self.settings_page.set_start_pages(list(self._page_titles.items()))
         self.tabs.nav_bar.icon_kinds = _NAV_ICONS
+        # Only on a Proxmox host, or while the remote server is one.
+        self._show_vms_tab(self.vms_page.available)
+        self.vms_page.availabilityChanged.connect(self._show_vms_tab)
 
         self.setCentralWidget(self.tabs)
 
@@ -1257,6 +1263,12 @@ class MainWindow(QMainWindow):
                 return frame
         return self.page_frames[0]
 
+    def _show_vms_tab(self, visible: bool) -> None:
+        index = self.tabs.indexOf(self._frame_for("vms"))
+        if not visible and self.tabs.currentIndex() == index:
+            self.tabs.setCurrentIndex(0)
+        self.tabs.setTabVisible(index, visible)
+
     def _on_tab_changed(self, index: int) -> None:
         self.processes_page.end_task_btn.setVisible(index == 0)
 
@@ -1291,6 +1303,7 @@ class MainWindow(QMainWindow):
             self.services_page.set_remote_services(None)
             self.autostart_page.set_remote_autostart(None)
             self.docker_page.set_remote_docker(None)
+            self.vms_page.set_remote_vms(None, remote=False)
             return
         self.processes_page.set_remote_rows(payload.get("processes"),
                                             payload.get("process_extras"),
@@ -1302,6 +1315,7 @@ class MainWindow(QMainWindow):
         self.docker_page.set_remote_docker(
             payload.get("docker"), payload.get("docker_error", "")
         )
+        self.vms_page.set_remote_vms(payload.get("vms"), payload.get("vms_error", ""))
 
     def _update_status(self, process_count: int, thread_count: int) -> None:
         self.status_label.setText(
@@ -1359,5 +1373,6 @@ class MainWindow(QMainWindow):
         self.sensors_page.shutdown()
         self.services_page.shutdown()
         self.docker_page.shutdown()
+        self.vms_page.shutdown()
         self.autostart_page.shutdown()
         self.benchmarks_page.shutdown()

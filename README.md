@@ -90,7 +90,7 @@ are example data.
 | ![Memory view](docs/screenshots/win11-light-memory.png) | ![GPU view](docs/screenshots/win10-dark-gpu.png) |
 | **Memory**: RAM (solid) and swap (dashed) in one graph, with a plain rating of whether memory is tight | **GPU**: selectable engines, dedicated and shared GPU memory, temperature and power |
 | ![Network view](docs/screenshots/win11-dark-network.png) | ![Disk view](docs/screenshots/win10-light-disk.png) |
-| **Network**: receive (solid) and send (dashed), auto-scaled | **Disk**: active time and transfer rate of every physical disk, model, used space and SMART values (power-on hours, temperature) once hardware data is set up |
+| **Network**: receive (solid) and send (dashed), auto-scaled | **Disk**: active time and transfer rate of every physical disk, model, used space and SMART values (power-on hours, temperature, and unfolded: defective and healthy sectors, wear, every attribute and their history) once hardware data is set up |
 
 **Processes and history**
 
@@ -139,7 +139,8 @@ are example data.
 - **Right-click menus** on every table and on the performance page, as on Windows: the
   actions of the page's buttons plus *Copy* and *Copy all* (pastes into a spreadsheet).
 - **Sensors**, **systemd services**, **Docker containers** (start/stop/restart/remove,
-  favorites, custom names and pictures) and **autostart entries** (enable/disable).
+  favorites, custom names and pictures), **Proxmox VE virtual machines and LXC containers**
+  (with the GPU use of each guest) and **autostart entries** (enable/disable).
 - **Benchmarks** for CPU, memory, GPU and disk using established Linux tools.
 - **Two designs** (Windows 10 / Windows 11) and **11 color schemes**, looking like the
   Windows Task Manager down to hover, selection and buttons.
@@ -386,7 +387,7 @@ sudo apt install ./dist/lintask_*.deb
 
 `build-deb.sh` only needs `dpkg-deb` (package `dpkg`, part of every Debian-based
 system); no `debhelper`, no `venv`, no `pip`. It prints the name of the finished file,
-e.g. `dist/lintask_1.3.5+20261210.1200.gcc73d75_all.deb` (the version contains
+e.g. `dist/lintask_1.3.6+20261216.1200.g5443f1f_all.deb` (the version contains
 the build time and the Git commit; pass your own with `./build-deb.sh 1.2.3`). If
 `dist/` already holds older builds, install the file the script printed instead of
 using the `*` wildcard.
@@ -917,6 +918,21 @@ The left column shows a small live graph for every device; click one to see deta
   lifetime reads/writes, power cycles, power-on hours, used/total space, where it is
   mounted (also through LUKS, LVM and software RAID; bind mounts of Docker or Snap are
   left out) and temperature (SMART values see [Hardware data notes](#hardware-data-notes)).
+  - **SMART details** below the values is folded up to one line with the verdict
+    (*Good*, *Warning* or *Failing*) and the number behind it. Click it to unfold:
+    - the health in full: defective sectors (replaced ones plus those the disk can't read
+      at the moment), healthy sectors and their share, reallocation events, CRC errors
+      (usually the cable), error log entries, the last self-test; on SSDs the life used,
+      on NVMe disks also the available spare, media errors and unsafe shutdowns,
+    - every attribute the disk reports, with current, worst and threshold value, the raw
+      value and whether it is failing,
+    - **History**: how the defective sectors, temperature, data written and read, wear,
+      power-on hours, power cycles and errors developed over 7 days, 30 days, a year or
+      everything recorded. Lintask saves one reading per disk and hour while it runs, and
+      after 30 days keeps one per day for up to ten years, filed under the disk's serial
+      number so that it survives `sda` and `sdb` swapping places. Switching off
+      *Record this computer's history* stops it, **Delete history** removes it.
+    In remote mode values and history are the server's.
 - **Network**: receive (solid line) and send (dashed line). The graph
   scales automatically (shown top right, e.g. `10,0 MBit/s`). Also: adapter, link
   speed, IPv4 address and totals since boot.
@@ -959,6 +975,23 @@ list. Search by name.
 
 Requires the `docker` CLI and permission to use it (e.g. membership in the `docker`
 group).
+
+### VMs (Proxmox VE)
+
+Only shown on a Proxmox VE host, or while the remote server is one. Lists the virtual
+machines and LXC containers of the node with ID, type, status, CPU % (of the guest's
+own cores, as in the Proxmox web interface), cores, memory, assigned memory, memory %,
+graphics card, GPU %, GPU memory and uptime. Search by name; **★ Favorite**, **Choose image...** and
+**Rename...** work as on the Docker tab.
+
+- The list comes from `pvesh get /cluster/resources` (which needs root, so run the
+  server as root on the host). CPU % is measured live from the guest's cgroup.
+- **GPU**: a container sharing the host's graphics card (`devN: /dev/nvidia0` or
+  `/dev/dri/...`, or an `lxc.mount.entry` of them) shows that card by name, and the GPU
+  use of its processes, found by their cgroup.
+- A card **passed through** to a VM (`hostpciN`, also through a PCI resource mapping)
+  appears by name, marked *(passed through)*. The guest's driver owns that card, so its
+  load can only be read inside the VM.
 
 ### Autostart
 
@@ -1065,6 +1098,11 @@ no terminal, no sudo and no service:
 2. On the laptop: **Settings → Remote server** → **Search network**. The PC is found and
    filled in; enter the access code (case and dashes don't matter) and click
    **Apply server connection**.
+
+Every server you connect to this way is kept under **Saved servers**, with the name you
+gave it and its access code. Choosing one there switches to it right away, so you can go
+back and forth between, say, your PC and a home server; **Remove** takes the chosen one
+off the list.
 
 The server runs as your own user as long as Lintask is open on the PC, also when it is
 closed to the panel (switching sharing on also switches on **Keep running in the panel
@@ -1224,6 +1262,10 @@ curl -H "Authorization: Bearer $TOKEN" http://SERVER:8765/api/v1/snapshot
 # History of the last 24 hours (60 to 31536000 seconds)
 curl -H "Authorization: Bearer $TOKEN" "http://SERVER:8765/api/v1/history?seconds=86400"
 
+# SMART history of one of the server's disks (60 to 315360000 seconds)
+curl -H "Authorization: Bearer $TOKEN" \
+     "http://SERVER:8765/api/v1/smart-history?device=sda&seconds=2592000"
+
 # Run a benchmark ("cpu", "memory", "gpu" or "disk")
 curl -H "Authorization: Bearer $TOKEN" \
      -d '{"kind": "cpu", "cpu_threads": 4, "cpu_seconds": 10}' \
@@ -1232,12 +1274,15 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 The snapshot contains `version`, `timestamp`, `hostname`, `system` (CPU, memory,
 network, uptime), `cpu_model`, `gpu`, `processes`, `sensors`, `services`, `docker`,
-`docker_error`, `autostart` and `disks`.
+`docker_error`, `vms` (`null` on a host without Proxmox VE), `vms_error`, `autostart` and
+`disks`.
 
 The history contains `seconds`, `step` (seconds per row), `now`, `columns` and `rows`, at
 most about 720 rows, oldest first. Each row starts with the time, followed by the average
 and the peak of each value (`cpu_avg`, `cpu_max`, ...). Rows without data are left out and
-values that weren't available are `null`.
+values that weren't available are `null`. The SMART history has the same shape; its rows
+hold the last reading of each step (`temp_c`, `reallocated_sectors`, `pending_sectors`,
+...) instead of averages and peaks.
 
 Error answers: `401` wrong or missing token, `409` a benchmark is already running, `413`
 request too large, `400` invalid request, `503` this server records no history.
@@ -1347,7 +1392,8 @@ LiveChart {
 
 - The settings file (including the server token) is readable only by your user.
 - The history file is readable only by its owner and holds system totals, no process
-  names. On a server, anyone with the token can read it through the API.
+  names, plus the SMART readings of each disk under its serial number. On a server,
+  anyone with the token can read it through the API; serial numbers are not sent.
 - The server always requires an access token unless started with `--no-auth`;
   tokens are compared in constant time.
 - Remote mode never runs actions on your local machine for data that comes from the
@@ -1386,8 +1432,10 @@ Project layout:
 | `app/main_window.py` | Main window, menus, Windows 10 / 11 stylesheets |
 | `app/themes.py` | Color schemes; a new scheme only needs a few base colors plus five chart colors |
 | `app/system_info.py` | All data collection (processes, hardware, disks, GPU, Docker, autostart) |
+| `app/vm_info.py` | Proxmox VE guests for the VMs tab: list, live CPU, GPU use by cgroup, passed-through cards |
 | `app/remote_server.py`, `app/remote_client.py` | Server mode and its client |
 | `app/history.py` | History: SQLite store, sampling and recording, free of Qt |
+| `app/smart_info.py` | SMART: what is read from smartctl's answer and how it is rated, free of Qt |
 | `app/memory_info.py` | Memory rating and the data view of the memory page |
 | `app/hardware_setup.py` | The *Set up hardware data with sudo* setup (helper, sudo and udev rules) |
 | `app/ui_scale.py` | UI scaling by screen resolution |
@@ -1431,8 +1479,8 @@ When all of them pass, the release job publishes a GitHub Release with every
 package and a `SHA256SUMS` file attached:
 
 ```bash
-git tag v1.3.5
-git push origin v1.3.5
+git tag v1.3.6
+git push origin v1.3.6
 ```
 
 Every push to `main` and every manual run (**Actions** tab → *Build packages* →

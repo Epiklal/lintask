@@ -1,8 +1,10 @@
-"""Persistent history of the system's totals, kept in a small SQLite file.
+"""Persistent history of the system's totals and of each disk's SMART values, kept in a
+small SQLite file.
 
 Free of Qt, because the headless server records with it as well. Each file describes only
 the computer it lives on: the desktop records itself, and the history of a server comes
-from the server's own file through its API. Only totals are stored, no process names.
+from the server's own file through its API. Only totals are stored, no process names;
+the SMART readings are filed under the serial number of their disk.
 """
 from __future__ import annotations
 
@@ -47,7 +49,24 @@ _VALUE_COLUMNS = ", ".join(COLUMNS[1:])
 _AGGREGATES = ", ".join(
     f"AVG({metric}_avg), MAX({metric}_max)" for metric in METRICS)
 
+# The SMART values of each disk, far slower than the totals above: one reading per hour,
+# and after SMART_HOURLY_KEEP only the last one of each day. They share the file but not
+# the table, since they belong to a disk and are states, not averages.
+SMART_BUCKET = 3600
+SMART_HOURLY_KEEP = 30 * 24 * 3600
+SMART_KEEP = 10 * 365 * 24 * 3600
+# Column names of the SMART table, as fixed as METRICS.
+SMART_METRICS = (
+    "temp_c", "power_on_hours", "power_cycles", "read_bytes_total", "write_bytes_total",
+    "reallocated_sectors", "pending_sectors", "uncorrectable_sectors", "crc_errors",
+    "media_errors", "error_log_entries", "life_used_percent", "available_spare_percent",
+)
+SMART_COLUMNS = ("time", *SMART_METRICS)
+_SMART_VALUE_COLUMNS = ", ".join(SMART_METRICS)
+MAX_DISK_KEY = 64
+
 _QUERY_RE = re.compile(r"seconds=([0-9]{1,10})")
+_SMART_QUERY_RE = re.compile(r"device=([A-Za-z0-9._-]{1,64})&seconds=([0-9]{1,10})")
 _MAX_MOMENT = 2 ** 37  # the year 6325
 _MAX_VALUE = 1e18
 
@@ -75,9 +94,9 @@ def _is_moment(value) -> bool:
     return _finite(value) is not None and 0 <= value <= _MAX_MOMENT
 
 
-def check_range(seconds: int) -> int:
-    if not MIN_RANGE_SECONDS <= seconds <= MAX_RANGE_SECONDS:
-        raise ValueError(f"range must be {MIN_RANGE_SECONDS} to {MAX_RANGE_SECONDS} seconds")
+def check_range(seconds: int, maximum: int = MAX_RANGE_SECONDS) -> int:
+    if not MIN_RANGE_SECONDS <= seconds <= maximum:
+        raise ValueError(f"range must be {MIN_RANGE_SECONDS} to {maximum} seconds")
     return seconds
 
 
@@ -89,7 +108,15 @@ def parse_range_query(query: str) -> int:
     return check_range(int(match.group(1)))
 
 
-def validate_payload(payload) -> dict:
+def parse_smart_query(query: str) -> tuple[str, int]:
+    """Device name and range of a SMART history request, as strict as parse_range_query."""
+    match = _SMART_QUERY_RE.fullmatch(query)
+    if not match:
+        raise ValueError("expected device=<name>&seconds=<number>")
+    return match.group(1), check_range(int(match.group(2)), SMART_KEEP)
+
+
+def validate_payload(payload, max_seconds: int = MAX_RANGE_SECONDS) -> dict:
     """Checks an answer of a server before anything draws it; raises ValueError."""
     if not isinstance(payload, dict):
         raise ValueError("history must be a JSON object")
@@ -101,7 +128,7 @@ def validate_payload(payload) -> dict:
     # The bounds keep the drawing safe: the axis steps through the range, and localtime()
     # and the number formats raise on absurd values.
     if _finite(step) is None or step <= 0 or not _is_moment(now) \
-            or _finite(seconds) is None or not 0 < seconds <= MAX_RANGE_SECONDS:
+            or _finite(seconds) is None or not 0 < seconds <= max_seconds:
         raise ValueError("invalid history range")
     if not isinstance(rows, list) or len(rows) > 2 * MAX_POINTS:
         raise ValueError("invalid history rows")
@@ -122,6 +149,7 @@ class HistoryStore:
         self.path = Path(path) if path else default_path()
         self._lock = threading.Lock()
         self._last_rollup: int | None = None
+        self._last_smart_prune: int | None = None
         self._db = self._open()
 
     def _open(self) -> sqlite3.Connection:
@@ -147,6 +175,11 @@ class HistoryStore:
                 db.execute(f"CREATE TABLE IF NOT EXISTS samples (tier INTEGER NOT NULL, "
                            f"bucket INTEGER NOT NULL, {columns}, PRIMARY KEY (tier, bucket)) "
                            f"WITHOUT ROWID")
+                # Added later without a new format number: an older Lintask ignores it.
+                smart_columns = ", ".join(f"{name} REAL" for name in SMART_METRICS)
+                db.execute(f"CREATE TABLE IF NOT EXISTS smart (disk TEXT NOT NULL, "
+                           f"bucket INTEGER NOT NULL, {smart_columns}, "
+                           f"PRIMARY KEY (disk, bucket)) WITHOUT ROWID")
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         except BaseException:
             db.close()
@@ -211,14 +244,61 @@ class HistoryStore:
                                 for value in row[1:])] for row in rows],
         }
 
+    def record_smart(self, disk: str, values: dict, now: float | None = None) -> None:
+        """Stores the SMART reading of one disk; the last one of an hour is what stays."""
+        row = [_finite(values.get(metric)) for metric in SMART_METRICS]
+        if not disk or len(disk) > MAX_DISK_KEY or all(value is None for value in row):
+            return
+        now = int(time.time() if now is None else now)
+        bucket = now // SMART_BUCKET * SMART_BUCKET
+        marks = ", ".join("?" * (len(row) + 2))
+        with self._lock, self._db:
+            self._db.execute(
+                f"INSERT OR REPLACE INTO smart (disk, bucket, {_SMART_VALUE_COLUMNS}) "
+                f"VALUES ({marks})", (disk, bucket, *row))
+            if bucket != self._last_smart_prune:
+                self._prune_smart(now)
+        self._last_smart_prune = bucket
+
+    def _prune_smart(self, now: int) -> None:
+        # Unlike the samples, readings from the future stay: a clock that starts in the
+        # past, as with an empty mainboard battery, would otherwise delete years of them.
+        self._db.execute("DELETE FROM smart WHERE bucket<?", (now - SMART_KEEP,))
+        # Past the hourly period one reading per day is enough: the day's last one.
+        hourly_since = now - SMART_HOURLY_KEEP
+        self._db.execute(
+            "DELETE FROM smart WHERE bucket<? AND (disk, bucket) NOT IN ("
+            "SELECT disk, MAX(bucket) FROM smart WHERE bucket<? GROUP BY disk, bucket / 86400)",
+            (hourly_since, hourly_since))
+
+    def query_smart(self, disk: str, seconds: int, now: float | None = None) -> dict:
+        """The SMART readings of one disk in the last `seconds`, oldest first and shaped
+        like query(): at most MAX_POINTS rows, each the last reading of its step."""
+        check_range(seconds, SMART_KEEP)
+        now = int(time.time() if now is None else now)
+        step = math.ceil(seconds / MAX_POINTS / SMART_BUCKET) * SMART_BUCKET
+        with self._lock:
+            # SQLite takes the other columns from the row that holds MAX(bucket).
+            rows = self._db.execute(
+                f"SELECT MAX(bucket), {_SMART_VALUE_COLUMNS} FROM smart "
+                f"WHERE disk=? AND bucket>=? AND bucket<=? GROUP BY bucket / ? ORDER BY 1",
+                (disk, now - seconds, now, step)).fetchall()
+        return {
+            "seconds": seconds, "step": step, "now": now, "columns": list(SMART_COLUMNS),
+            "rows": [[row[0], *(None if value is None else round(value, 2)
+                                for value in row[1:])] for row in rows],
+        }
+
     def clear(self) -> None:
         """Removes everything, including what deleting leaves behind in the file."""
         with self._lock:
             with self._db:
                 self._db.execute("DELETE FROM samples")
+                self._db.execute("DELETE FROM smart")
             self._db.execute("VACUUM")
             self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._last_rollup = None
+            self._last_smart_prune = None
 
     def close(self) -> None:
         with self._lock:

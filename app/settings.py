@@ -201,6 +201,54 @@ class Settings:
         self._restrict_permissions()
 
     @property
+    def remote_servers(self) -> list[dict]:
+        """The saved servers to switch between, each with name, host, port and token.
+        A connection from before this list existed counts as its only entry."""
+        if not self._store.contains("remote_servers"):
+            if not self.remote_token and self.remote_host == DEFAULT_REMOTE_HOST:
+                return []
+            return [{"name": self.remote_host, "host": self.remote_host,
+                     "port": self.remote_port, "token": self.remote_token}]
+        try:
+            data = json.loads(self._store.value("remote_servers", "[]", type=str))
+        except (TypeError, ValueError):
+            return []
+        servers = []
+        for entry in data if isinstance(data, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            host, port = entry.get("host"), entry.get("port")
+            if not isinstance(host, str) or not host or isinstance(port, bool) \
+                    or not isinstance(port, int) or not 1 <= port <= 65535:
+                continue
+            name, token = entry.get("name"), entry.get("token")
+            servers.append({"name": name if isinstance(name, str) and name else host,
+                            "host": host, "port": port,
+                            "token": token if isinstance(token, str) else ""})
+        return servers
+
+    def set_remote_servers(self, servers: list[dict]) -> None:
+        self._store.setValue("remote_servers", json.dumps(servers))
+        self._store.sync()  # the tokens are in there
+        self._restrict_permissions()
+
+    def save_remote_server(self, name: str, host: str, port: int, token: str) -> None:
+        """Adds the server to the saved ones, or updates the one at this address."""
+        servers = self.remote_servers
+        entry = {"name": name or host, "host": host, "port": port, "token": token}
+        for index, server in enumerate(servers):
+            if (server["host"], server["port"]) == (host, port):
+                servers[index] = entry
+                break
+        else:
+            servers.append(entry)
+        self.set_remote_servers(servers)
+
+    def remove_remote_server(self, host: str, port: int) -> None:
+        self.set_remote_servers([server for server in self.remote_servers
+                                 if (server["host"], server["port"]) != (host, port)])
+
+    @property
     def share_enabled(self) -> bool:
         """"Share this PC": the window runs a server for other computers."""
         return self._store.value("share_enabled", False, type=bool)
@@ -237,6 +285,15 @@ class Settings:
         self._store.setValue("smart_sudo_enabled", value)
 
     @property
+    def smart_details_expanded(self) -> bool:
+        """Whether the SMART details below a disk's values are unfolded."""
+        return self._store.value("smart_details_expanded", False, type=bool)
+
+    @smart_details_expanded.setter
+    def smart_details_expanded(self, value: bool) -> None:
+        self._store.setValue("smart_details_expanded", value)
+
+    @property
     def memory_cache_option(self) -> bool:
         return self._store.value("memory_cache_option", False, type=bool)
 
@@ -265,6 +322,19 @@ class Settings:
 
     def set_docker_meta(self, meta: dict) -> None:
         self._store.setValue("docker_meta", json.dumps(meta))
+
+    @property
+    def vm_meta(self) -> dict:
+        """Per-guest UI metadata of the VMs tab, like docker_meta, keyed by the guest's name."""
+        raw = self._store.value("vm_meta", "{}", type=str)
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def set_vm_meta(self, meta: dict) -> None:
+        self._store.setValue("vm_meta", json.dumps(meta))
 
     def column_widths(self, table_key: str) -> list[int] | None:
         """Saved column widths for a table (e.g. "processes"), or None if never set."""

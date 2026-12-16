@@ -26,6 +26,7 @@ from PySide6.QtCore import QThread, Signal
 
 from app.hardware_setup import smart_helper, sudo_helper
 from app.i18n import N_
+from app.smart_info import parse_smartctl
 
 # A leftover nvidia-smi is useless while nouveau drives the card (no NVIDIA module).
 _NVIDIA_SMI = (shutil.which("nvidia-smi")
@@ -1738,23 +1739,9 @@ def _read_disk_temp_c(dev_path: str) -> float | None:
     return None
 
 
-def _smart_value(data: dict, *keys: str) -> float | None:
-    """Read the numeric SMART value stored directly or beneath ``value``."""
-    for key in keys:
-        value = data.get(key)
-        if isinstance(value, dict):
-            for nested_key in ("value", "hours", "current", "temperature"):
-                nested_value = value.get(nested_key)
-                if isinstance(nested_value, (int, float)):
-                    value = nested_value
-                    break
-        if isinstance(value, (int, float)):
-            return float(value)
-    return None
-
-
 def _smartctl_disk_stats(device: str, use_sudo: bool = False, run=None) -> dict:
-    """Return best-effort lifetime SMART metrics for one Linux block device.
+    """Return the best-effort SMART reading of one Linux block device: lifetime totals,
+    health, sector counts and the attribute list (see app.smart_info).
 
     `run(cmd, timeout)` executes the commands; DiskSmartWorker passes its
     interruptible _run_command."""
@@ -1779,52 +1766,7 @@ def _smartctl_disk_stats(device: str, use_sudo: bool = False, run=None) -> dict:
             break
         except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError):
             continue
-    if data is None:
-        return {}
-
-    temperature = _smart_value(data.get("temperature", {}), "current", "drive_temperature")
-    power_cycles = _smart_value(data, "power_cycle_count", "power_cycles")
-    power_on_hours = _smart_value(data, "power_on_time", "power_on_hours")
-    read_bytes = write_bytes = None
-
-    # NVMe data units are defined as 512,000 bytes by the NVMe specification.
-    nvme = data.get("nvme_smart_health_information_log", {})
-    nvme_read_units = _smart_value(nvme, "data_units_read")
-    nvme_write_units = _smart_value(nvme, "data_units_written")
-    if nvme_read_units is not None:
-        read_bytes = nvme_read_units * 512_000
-    if nvme_write_units is not None:
-        write_bytes = nvme_write_units * 512_000
-    if power_cycles is None:
-        power_cycles = _smart_value(nvme, "power_cycles")
-    if power_on_hours is None:
-        power_on_hours = _smart_value(nvme, "power_on_hours")
-    if temperature is None:
-        temperature = _smart_value(nvme, "temperature", "composite_temperature")
-
-    ata = data.get("ata_smart_attributes", {}).get("table", [])
-    for attribute in ata:
-        name = attribute.get("name")
-        raw = _smart_value(attribute.get("raw", {}), "value")
-        if raw is None:
-            continue
-        if name == "Power_Cycle_Count" and power_cycles is None:
-            power_cycles = raw
-        elif name == "Power_On_Hours" and power_on_hours is None:
-            power_on_hours = raw
-        elif name == "Temperature_Celsius" and temperature is None:
-            temperature = raw
-        elif name in ("Total_LBAs_Read", "Host_Reads_32MiB") and read_bytes is None:
-            read_bytes = raw * (32 * 1024 * 1024 if name == "Host_Reads_32MiB" else 512)
-        elif name in ("Total_LBAs_Written", "Host_Writes_32MiB") and write_bytes is None:
-            write_bytes = raw * (32 * 1024 * 1024 if name == "Host_Writes_32MiB" else 512)
-    return {
-        "temp_c": temperature,
-        "power_cycles": power_cycles,
-        "power_on_hours": power_on_hours,
-        "read_bytes_total": read_bytes,
-        "write_bytes_total": write_bytes,
-    }
+    return parse_smartctl(data) if isinstance(data, dict) else {}
 
 
 class DiskSmartWorker(StoppableWorker):
@@ -2605,20 +2547,51 @@ class DockerWorker(StoppableWorker):
         return pids
 
 
-def docker_container_action(container_id: str, action: str) -> tuple[bool, str]:
-    """Run a docker lifecycle action ('start', 'stop', 'restart' or 'rm') on a container."""
+# `docker stop` waits 10 s for the container before it kills it, `restart` does that and starts it
+# again; a slow daemon adds more. The call runs in DockerActionWorker, so a generous limit is fine.
+_DOCKER_ACTION_TIMEOUT = 60
+
+
+def docker_container_action(container_id: str, action: str, run_command=None) -> tuple[bool, str]:
+    """Run a docker lifecycle action ('start', 'stop', 'restart' or 'rm') on a container.
+
+    Takes seconds (`docker stop` waits for the container), so never call it on the UI
+    thread: DockerActionWorker runs it and passes its interruptible run_command."""
     docker = shutil.which("docker")
     if not docker:
         return False, N_("Docker is not installed.")
     cmd = [docker, "rm", "-f", container_id] if action == "rm" else [docker, action, container_id]
     try:
-        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=15)
+        if run_command is None:
+            subprocess.run(cmd, check=True, capture_output=True, text=True,
+                           timeout=_DOCKER_ACTION_TIMEOUT)
+        else:
+            run_command(cmd, timeout=_DOCKER_ACTION_TIMEOUT, check=True)
         return True, ""
     except subprocess.CalledProcessError as exc:
         return False, (exc.stderr or str(exc)).strip()
     except (subprocess.TimeoutExpired, OSError) as exc:
         return False, str(exc)
 
+
+
+class DockerActionWorker(StoppableWorker):
+    """Runs one docker_container_action off the UI thread and reports it in `done`
+    (action, ok, error). stop() only ends the docker CLI; the daemon finishes the action."""
+
+    done = Signal(str, bool, str)
+
+    def __init__(self, container_id: str, action: str, parent=None):
+        super().__init__(parent)
+        self._container_id = container_id
+        self._action = action
+
+    def run(self) -> None:
+        try:
+            ok, error = docker_container_action(self._container_id, self._action, self._run_command)
+        except WorkerStopped:
+            return
+        self.done.emit(self._action, ok, error)
 
 def kill_processes(pids: list[int]) -> tuple[bool, str]:
     """End the given processes together with all their child processes.

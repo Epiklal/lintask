@@ -55,6 +55,10 @@ def draw_nav_icon(painter: QPainter, kind: str, rect: QRectF, color: QColor) -> 
                              p(0.06, 0.73), p(0.06, 0.27)])
         painter.drawPolyline([p(0.06, 0.27), p(0.5, 0.5), p(0.94, 0.27)])
         painter.drawLine(p(0.5, 0.5), p(0.5, 0.96))
+    elif kind == "vms":  # monitor on a stand
+        painter.drawRoundedRect(QRectF(p(0.04, 0.1), p(0.96, 0.7)), 2, 2)
+        painter.drawLine(p(0.5, 0.7), p(0.5, 0.88))
+        painter.drawLine(p(0.28, 0.9), p(0.72, 0.9))
     elif kind == "autostart":  # gauge
         path = QPainterPath()
         path.arcMoveTo(QRectF(p(0.04, 0.14), p(0.96, 1.06)), 200)
@@ -138,6 +142,8 @@ class NavTabBar(QTabBar):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.fillRect(self.rect(), self._bg)
         for index in range(self.count()):
+            if not self.isTabVisible(index):
+                continue
             rect = QRectF(self.tabRect(index)).adjusted(6, 2, -6, -2)
             selected = index == self.currentIndex()
             if selected or index == self._hover:
