@@ -1,8 +1,8 @@
 # Lintask
 
 A native Linux system monitor that looks and feels like the Windows Task Manager.
-Choose the classic **Windows 10** look or the modern **Windows 11** look, pick a light,
-dark or one of nine popular color schemes, and get live processes, detailed
+Choose the classic **Windows 10** look or the modern **Windows 11** look, pick light,
+dark or one of nine other color schemes, and get live processes,
 performance graphs, sensors, services, Docker containers, autostart entries and
 hardware benchmarks in one PySide6 desktop application. A built-in **server mode**
 lets you watch a headless Linux server from your desktop.
@@ -51,18 +51,17 @@ The **Per core** button switches between the first two. The choice is remembered
 | ![One graph per CCD](docs/screenshots/win11-dark-cpu-ccds.png) | ![One graph per logical processor, grouped by CCD](docs/screenshots/win10-light-cpu-threads.png) | ![One graph for the whole CPU](docs/screenshots/win10-dark-cpu-overall.png) |
 | One graph per CCD, titled with its threads (*CCD 1 · CPU 0–7, 16–23*) | One graph per thread, each CCD on rows of its own | The whole CPU in one graph, like on Windows |
 
-- **CCDs are found automatically** from the CPUs that share an L3 cache (on Zen 2,
+- Lintask finds the CCDs from the CPUs that share an L3 cache (on Zen 2,
   with two L3 caches per CCD, both are merged into one CCD). No setup and no root
   rights are needed for the graphs.
-- **One line per CCD** below the graph: `CCD 1: 55 °C · 39% · 4.52 GHz` – the
+- Below the graph there is one line per CCD: `CCD 1: 55 °C · 39% · 4.52 GHz` – the
   temperature of that die (`Tccd` from the `k10temp` driver), its load and its
   average clock. After **Set up hardware data with sudo** in the settings the line
   also shows the **power draw of each CCD** (`· 21.3 W`), read from the energy
   counter of every core.
-- **Clear borders**: in the *Logical processors* grid a slightly thicker line
-  (2 px) separates the CCDs and a thick line (4 px) separates the sockets. Hover a
+- In the *Logical processors* grid a 2 px line separates the CCDs and a thick line (4 px) separates the sockets. Hover a
   graph to see where it belongs (*CPU 17 · CCD 2*).
-- **Any size**: up to 2 CCDs are shown in one column, up to 8 in two, more in four.
+- Up to 2 CCDs are shown in one column, up to 8 in two, more in four.
   Boards with several CPUs name every die by socket (*Socket 2 · CCD 3*) and also
   show *Sockets* and the *Highest temperature*.
 
@@ -120,40 +119,32 @@ are example data.
 
 ## Features at a glance
 
-- **Processes** with Windows-style grouping, heat map, overall usage in the column
+- Processes with Windows-style grouping, heat map, overall usage in the column
   headers, search, end task, run new task and drag & drop to start programs.
-- **History** of CPU, memory, swap, disks, network, temperatures and GPU, kept for up to a
-  year in a small local file. Also shows the history of a server in remote mode.
-- **Performance** graphs for CPU (overall, per logical processor or per CCD), memory, every physical disk, network (auto-scaled, send/receive) and every
-  GPU (selectable engines, dedicated and shared memory).
-- **Memory** under Performance with one graph for RAM and swap and a plain rating of
-  whether memory is actually tight. A data view lists everything else: kernel figures,
-  swap devices, every module and the module temperatures.
-- **CCD view** for AMD Ryzen, Threadripper and EPYC: temperature, load, clock and
-  power draw of every CCD, and the per-thread graphs grouped by CCD and socket
-  ([details](#cpu-and-ccd-view)).
-- **Every GPU is detected**: AMD, NVIDIA and Intel (including Arc), also on systems with
-  several GPUs. Multi-socket boards show each CPU separately.
-- **Detailed hardware data**: CPU temperature and frequency, RAM speed and module
-  temperature, SMART disk data, GPU model, driver, temperature, power and PCIe link.
-- **Right-click menus** on every table and on the performance page, as on Windows: the
-  actions of the page's buttons plus *Copy* and *Copy all* (pastes into a spreadsheet).
-- **Sensors**, **systemd services**, **Docker containers** (start/stop/restart/remove,
-  favorites, custom names and pictures), **Proxmox VE virtual machines and LXC containers**
-  (with the GPU use of each guest) and **autostart entries** (enable/disable).
-- **Benchmarks** for CPU, memory, GPU and disk using established Linux tools.
-- **Two designs** (Windows 10 / Windows 11) and **11 color schemes**, looking like the
-  Windows Task Manager down to hover, selection and buttons.
-- **Scales with the screen**: the interface looks the same on 720p, 1080p, 4K or 8K,
-  worked out per screen; a fixed size can be set in the settings.
-- **Always on top** (also on KDE Plasma Wayland) and a **default start page**; window
-  size, position and the CPU view are remembered.
-- **Share this PC**: one switch in the settings lets another computer with Lintask
-  show this PC's data; the other computer finds it with **Search network**.
-- **Server mode**: monitor a headless machine over the network, protected by an
-  access token.
-- **Customizable**: refresh rates, column widths and row height are remembered, and
-  your own Qt Style Sheet (QSS) rules can override anything.
+- Performance graphs for CPU (overall, per logical processor or per CCD), memory, every
+  physical disk, network and every GPU (AMD, NVIDIA and Intel including Arc, also several
+  at once). Multi-socket boards show each CPU separately.
+- A history of CPU, memory, swap, disks, network, temperatures and GPU, kept for up to a
+  year in a small local file, also for a server in remote mode.
+- Memory page with one graph for RAM and swap and a plain rating of whether memory is
+  actually tight, plus a data view with kernel figures, swap devices and every module.
+- Hardware data: CPU temperature and frequency, RAM speed and module temperature, SMART
+  disk data, GPU model, driver, temperature, power and PCIe link.
+- Right-click menus on every table and on the performance page, with *Copy* and
+  *Copy all* (pastes into a spreadsheet).
+- Tabs for sensors, systemd services, Docker containers, Proxmox VE virtual machines and
+  LXC containers (with the GPU use of each guest) and autostart entries.
+- Benchmarks for CPU and memory (`sysbench`), GPU (`glmark2`, `vkmark`) and disk (`fio`).
+- Two designs (Windows 10 / Windows 11) and 11 color schemes.
+- The interface scales per screen, so it looks the same on 720p, 1080p, 4K or 8K; a fixed
+  size can be set in the settings.
+- Always on top (also on KDE Plasma Wayland) and a default start page; window size,
+  position and the CPU view are remembered.
+- *Share this PC* lets another computer with Lintask show this PC's data; the other
+  computer finds it with *Search network*.
+- Server mode: monitor a headless machine over the network, protected by an access token.
+- Refresh rates, column widths and row height are remembered, and your own Qt Style Sheet
+  (QSS) rules can override anything.
 
 ## What gets installed
 
@@ -221,9 +212,9 @@ for your user group, right away and on every boot through a udev rule
 eudev). Since Linux 5.10 the kernel makes them readable only by root (because of
 the PLATYPUS side channel, CVE-2020-8694: programs that can read the counters may be
 able to derive secrets from them), so without this the CPU power draw (and on Intel the
-iGPU power draw) shows *No read permission*. The unlock applies to every program of
+iGPU power draw) shows *No read permission*. This read access applies to every program of
 your user group, so skip the setup if you run untrusted code under that group. On NixOS `/etc` is read-only: the
-setup unlocks the counters until the next reboot and prints the
+setup makes the counters readable until the next reboot and prints the
 `services.udev.extraRules` line to add to `/etc/nixos/configuration.nix`.
 
 The button detects your package manager (apt, dnf, pacman, zypper, apk) and opens
@@ -1084,10 +1075,9 @@ size** if you prefer; it takes effect after a restart.
 ## Remote monitoring (server mode)
 
 The same program can run **headless on a server** (no desktop needed) and send its
-data to the desktop application on another computer. This is useful for a home
-server, NAS or VM.
+data to the desktop application on another computer, for example from a NAS or a VM.
 
-### The easy way: Share this PC
+### Share this PC (two computers with a desktop)
 
 Between two computers with a desktop, for example your PC and your laptop, you need
 no terminal, no sudo and no service:
@@ -1196,7 +1186,7 @@ systemctl status lintask-server
 Without a token in that file, a new one is generated on every start and written to
 the journal (`journalctl -u lintask-server`). The service runs as a dynamic
 system user, which is enough for processes, CPU, memory, disks, network and sensors.
-For SMART and RAM details (sudo helper), the Docker tab and the disk benchmark, run it
+For SMART and RAM details (hardware helper), the Docker tab and the disk benchmark, run it
 as a real user instead:
 
 ```bash
@@ -1289,8 +1279,7 @@ request too large, `400` invalid request, `503` this server records no history.
 
 ## Benchmarks
 
-The **Benchmarks** tab uses established Linux tools instead of custom benchmark
-loops:
+The **Benchmarks** tab runs these tools instead of its own benchmark loops:
 
 | Area | Tool | Result |
 | --- | --- | --- |
@@ -1399,7 +1388,7 @@ LiveChart {
 - Remote mode never runs actions on your local machine for data that comes from the
   server.
 - Autostart changes only ever touch `.desktop` files in the XDG autostart folders.
-- The optional SMART helper runs as root through sudo. It ignores the caller's
+- The optional hardware helper (`lintask-smartctl`) runs as root through sudo. It ignores the caller's
   environment and validates its arguments. It can read SMART and memory data, move the
   memory of your own processes to swap, and empty the page cache.
 - A token of your own belongs into `LINTASK_SERVER_TOKEN`: `--token` is visible to all
@@ -1489,6 +1478,5 @@ workflow artifacts instead of creating a release.
 
 ## Contributing
 
-Issues and pull requests are welcome. Keep changes focused, preserve the
-non-blocking UI behavior, and include a focused test when adding or changing a
-feature.
+Issues and pull requests are welcome. Please add a test when you add or change a
+feature, and keep slow work off the UI thread.
