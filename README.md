@@ -59,8 +59,8 @@ The **Per core** button switches between the first two. The choice is remembered
   average clock. After **Set up hardware data with sudo** in the settings the line
   also shows the **power draw of each CCD** (`· 21.3 W`), read from the energy
   counter of every core.
-- In the *Logical processors* grid a 2 px line separates the CCDs and a thick line (4 px) separates the sockets. Hover a
-  graph to see where it belongs (*CPU 17 · CCD 2*).
+- In the *Logical processors* grid a 2 px line separates the CCDs and a 4 px line
+  separates the sockets. Hover a graph to see where it belongs (*CPU 17 · CCD 2*).
 - Up to 2 CCDs are shown in one column, up to 8 in two, more in four.
   Boards with several CPUs name every die by socket (*Socket 2 · CCD 3*) and also
   show *Sockets* and the *Highest temperature*.
@@ -122,20 +122,26 @@ are example data.
 - Processes with Windows-style grouping, heat map, overall usage in the column
   headers, search, end task, run new task and drag & drop to start programs.
 - Performance graphs for CPU (overall, per logical processor or per CCD), memory, every
-  physical disk, network and every GPU (AMD, NVIDIA and Intel including Arc, also several
-  at once). Multi-socket boards show each CPU separately.
+  physical disk, network (auto-scaled, send/receive) and every GPU (AMD, NVIDIA and Intel
+  including Arc, also several at once; selectable engines, dedicated and shared memory).
+  Multi-socket boards show each CPU separately.
+- CCD view for AMD Ryzen, Threadripper and EPYC: temperature, load, clock and power draw
+  of every CCD, and the per-thread graphs grouped by CCD and socket
+  ([details](#cpu-and-ccd-view)).
 - A history of CPU, memory, swap, disks, network, temperatures and GPU, kept for up to a
   year in a small local file, also for a server in remote mode.
 - Memory page with one graph for RAM and swap and a plain rating of whether memory is
   actually tight, plus a data view with kernel figures, swap devices and every module.
 - Hardware data: CPU temperature and frequency, RAM speed and module temperature, SMART
   disk data, GPU model, driver, temperature, power and PCIe link.
-- Right-click menus on every table and on the performance page, with *Copy* and
-  *Copy all* (pastes into a spreadsheet).
-- Tabs for sensors, systemd services, Docker containers, Proxmox VE virtual machines and
-  LXC containers (with the GPU use of each guest) and autostart entries.
+- Right-click menus on every table and on the performance page, as on Windows: the
+  actions of the page's buttons plus *Copy* and *Copy all* (pastes into a spreadsheet).
+- Tabs for sensors, systemd services, Docker containers (start/stop/restart/remove,
+  favorites, custom names and pictures), Proxmox VE virtual machines and LXC containers
+  (with the GPU use of each guest) and autostart entries (enable/disable).
 - Benchmarks for CPU and memory (`sysbench`), GPU (`glmark2`, `vkmark`) and disk (`fio`).
-- Two designs (Windows 10 / Windows 11) and 11 color schemes.
+- Two designs (Windows 10 / Windows 11) and 11 color schemes, matching the Windows Task
+  Manager down to hover, selection and buttons.
 - The interface scales per screen, so it looks the same on 720p, 1080p, 4K or 8K; a fixed
   size can be set in the settings.
 - Always on top (also on KDE Plasma Wayland) and a default start page; window size,
