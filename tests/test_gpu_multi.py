@@ -132,6 +132,13 @@ class TestListGpus(unittest.TestCase):
 
 
 class TestPerGpuQueries(unittest.TestCase):
+    def setUp(self):
+        system_info.clear_nvidia_cache()
+        # These test the nvidia-smi path; NVML has tests of its own.
+        patcher = mock.patch.object(system_info, "_nvml", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_nvidia_commands_select_their_gpu(self):
         monitor = GpuSystemMonitor.__new__(GpuSystemMonitor)
         monitor._nvidia = "/usr/bin/nvidia-smi"
@@ -425,6 +432,13 @@ class FakeDmon:
 class TestManyGpus(unittest.TestCase):
     """Ten, twenty or more cards: no fixed limit, and one round stays a single nvidia-smi
     query, one dmon per 16 GPUs and one /proc scan, however many GPUs there are."""
+    def setUp(self):
+        system_info.clear_nvidia_cache()
+        # These test the nvidia-smi path; NVML has tests of its own.
+        patcher = mock.patch.object(system_info, "_nvml", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
 
     def test_ten_nvidia_and_ten_amd_are_all_listed(self):
         with tempfile.TemporaryDirectory() as drm:

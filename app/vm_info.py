@@ -54,7 +54,10 @@ def vm_row_from_dict(data: dict) -> VmRow:
 
 
 _PVESH = shutil.which("pvesh") or ("/usr/bin/pvesh" if os.path.exists("/usr/bin/pvesh") else None)
-_RESOURCES_MAX_AGE = 4.0  # pvestatd updates them every ~10 s anyway
+# pvesh starts a Perl interpreter that takes about half a second of CPU, and pvestatd
+# updates what it reports only every ~10 s anyway. The CPU of running guests comes from
+# their cgroups on every poll.
+_RESOURCES_MAX_AGE = 10.0
 _RETRY_SECONDS = 5.0
 _CGROUP_ROOT = "/sys/fs/cgroup"
 _QEMU_CONFIG_DIR = "/etc/pve/qemu-server"

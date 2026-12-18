@@ -523,3 +523,48 @@ class TestArguments(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestClientHangsUp(unittest.TestCase):
+    """A client that closes the connection before the answer is out is no error: the
+    journal of a server stays free of tracebacks for it."""
+
+    def _handle(self, error: BaseException) -> str:
+        server = remote_server._MonitoringServer.__new__(remote_server._MonitoringServer)
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            try:
+                raise error
+            except BaseException:  # noqa: BLE001 - handle_error reads sys.exc_info()
+                server.handle_error(None, ("192.0.2.7", 50000))
+        return output.getvalue()
+
+    def test_broken_pipe_and_reset_are_quiet(self):
+        self.assertEqual(self._handle(BrokenPipeError(32, "Broken pipe")), "")
+        self.assertEqual(self._handle(ConnectionResetError(104, "reset")), "")
+
+    def test_other_errors_are_still_reported(self):
+        self.assertIn("ValueError", self._handle(ValueError("bug")))
+
+
+
+class TestSlowParts(unittest.TestCase):
+    """The process list and the other slow parts are read at most once per their interval,
+    however often clients ask."""
+
+    def test_read_once_per_interval(self):
+        reads = []
+        clock = [100.0]
+        with mock.patch.object(remote_server.time, "monotonic", side_effect=lambda: clock[0]):
+            processes = remote_server.at_most_every(1.0, lambda: reads.append(1) or len(reads))
+            self.assertEqual(processes(), 1)
+            clock[0] = 100.5
+            self.assertEqual(processes(), 1)
+            clock[0] = 101.0
+            self.assertEqual(processes(), 2)
+
+    def test_a_failed_read_is_tried_again(self):
+        answers = iter([None, ["sshd"]])
+        services = remote_server.at_most_every(60.0, lambda: next(answers))
+        self.assertIsNone(services())
+        self.assertEqual(services(), ["sshd"])

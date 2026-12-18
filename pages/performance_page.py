@@ -1207,7 +1207,9 @@ class PerformancePage(QWidget):
             self._show_disk_names()
             self.remoteSnapshotReady.emit({"remote_disabled": True})
             return
-        self._remote_worker = RemoteSnapshotWorker(host, port, token, parent=self)
+        self._remote_worker = RemoteSnapshotWorker(host, port, token,
+                                                   interval=self.timer.interval() / 1000,
+                                                   parent=self)
         self._remote_worker.snapshotReady.connect(self._on_remote_snapshot_ready)
         self._remote_worker.connectionError.connect(self._on_remote_error)
         self._remote_worker.start()
@@ -1605,4 +1607,7 @@ class PerformancePage(QWidget):
 
     def set_refresh_interval(self, milliseconds: int) -> None:
         self.timer.setInterval(milliseconds)
+        # The server is asked as often as this PC would be measured.
+        if self._remote_worker is not None:
+            self._remote_worker.interval = milliseconds / 1000
 
