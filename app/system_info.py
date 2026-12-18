@@ -3,6 +3,7 @@ so the process list never stalls the UI thread, no matter how many processes exi
 """
 from __future__ import annotations
 
+import copy
 import ctypes
 import fcntl
 import functools
@@ -25,6 +26,7 @@ import psutil
 from PySide6.QtCore import QThread, Signal
 
 from app.hardware_setup import smart_helper, sudo_helper
+from app import nvml
 from app.i18n import N_
 from app.smart_info import parse_smartctl
 
@@ -32,6 +34,60 @@ from app.smart_info import parse_smartctl
 _NVIDIA_SMI = (shutil.which("nvidia-smi")
                if os.path.isdir("/proc/driver/nvidia") or not os.path.isdir("/sys/module/nouveau")
                else None)
+
+# NVIDIA cards are read through NVML (app/nvml.py) where the driver's library loads, and
+# through nvidia-smi otherwise. Each nvidia-smi start costs about 40 ms of CPU: its
+# per-process numbers and dmon samples (engines, PCIe traffic) are then read at most this
+# often. The per-process numbers are shared in any case: the process list and the VMs
+# tab both want them, and NVML hands each sample out only once.
+NVIDIA_SLOW_MAX_AGE = 2.0
+_slow_cache_lock = threading.Lock()
+_slow_cache: dict[tuple, tuple[float, object]] = {}
+
+
+def _slow_reading(key: tuple, read):
+    """read(), or a copy of its result from a call with the same key within
+    NVIDIA_SLOW_MAX_AGE. None and exceptions are passed on and not remembered."""
+    with _slow_cache_lock:
+        cached = _slow_cache.get(key)
+        if cached is not None and time.monotonic() - cached[0] < NVIDIA_SLOW_MAX_AGE:
+            return copy.deepcopy(cached[1])
+    value = read()
+    if value is not None:
+        with _slow_cache_lock:
+            _slow_cache[key] = (time.monotonic(), copy.deepcopy(value))
+    return value
+
+
+def _nvidia_output(args: list[str], timeout: float) -> str:
+    """check_output(args) of an nvidia-smi command, through _slow_reading."""
+    return _slow_reading(("nvidia-smi", *args), lambda: subprocess.check_output(
+        args, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+        stderr=subprocess.DEVNULL))
+
+
+def clear_nvidia_cache() -> None:
+    with _slow_cache_lock:
+        _slow_cache.clear()
+
+
+def _nvml():
+    """NVML where NVIDIA cards are read at all (see _NVIDIA_SMI), None to use nvidia-smi."""
+    return nvml.load() if _NVIDIA_SMI else None
+
+
+def _nvml_row(library, index: int) -> dict | None:
+    """What _parse_nvidia_row makes of the _NVIDIA_FIELDS row of this GPU, from NVML."""
+    result = library.stats(index)
+    if result is None:
+        return None
+    link = library.pcie_link(index)
+    if link is not None:
+        result["pcie"] = _pcie_link_info(*link)
+    else:
+        result |= {"pcie": {}, "gtt_used_mb": None, "gtt_total_mb": None}
+    return result
+
 
 _DRM_DRIVER_RE = re.compile(r"^drm-driver:\s+(\S+)", re.MULTILINE)
 _DRM_PDEV_RE = re.compile(r"^drm-pdev:\s+(\S+)", re.MULTILINE)
@@ -291,12 +347,16 @@ class GpuMonitor:
         return usage
 
     def _poll_nvidia(self) -> dict[int, dict]:
+        library = _nvml()
+        if library is not None:
+            return _slow_reading(("nvml-processes",), lambda: library.processes(
+                list(range(library.device_count())))) or {}
+        return self._poll_nvidia_smi()
+
+    def _poll_nvidia_smi(self) -> dict[int, dict]:
         usage: dict[int, dict] = {}
         try:
-            out = subprocess.check_output(
-                [self._nvidia, "pmon", "-c", "1", "-s", "u"],
-                text=True, encoding="utf-8", errors="replace", timeout=3, stderr=subprocess.DEVNULL,
-            )
+            out = _nvidia_output([self._nvidia, "pmon", "-c", "1", "-s", "u"], timeout=3)
             for line in out.splitlines():
                 if not line or line.startswith("#"):
                     continue
@@ -315,11 +375,8 @@ class GpuMonitor:
             pass
 
         try:
-            out = subprocess.check_output(
-                [self._nvidia, "--query-compute-apps=pid,used_memory",
-                 "--format=csv,noheader,nounits"],
-                text=True, encoding="utf-8", errors="replace", timeout=3, stderr=subprocess.DEVNULL,
-            )
+            out = _nvidia_output([self._nvidia, "--query-compute-apps=pid,used_memory",
+                                  "--format=csv,noheader,nounits"], timeout=3)
             for line in out.splitlines():
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) != 2:
@@ -731,6 +788,12 @@ def _nvidia_query_all() -> dict[int, dict] | None:
     """_parse_nvidia_row for every NVIDIA GPU from one nvidia-smi call, None if it fails."""
     if not _NVIDIA_SMI:
         return None
+    library = _nvml()
+    if library is not None:
+        rows = {index: row for index in range(library.device_count())
+                if (row := _nvml_row(library, index)) is not None}
+        if rows:
+            return rows
     for fields in (_NVIDIA_FIELDS, _NVIDIA_LEGACY_FIELDS):
         try:
             out = subprocess.check_output(
@@ -750,10 +813,20 @@ def _nvidia_query_all() -> dict[int, dict] | None:
 
 
 def _nvidia_engines_all(indices: list[int]) -> dict[int, dict] | None:
-    """dmon sample (_parse_nvidia_dmon) of the given NVIDIA GPUs; one dmon call per 16 GPUs, which run
-    side by side since each one samples for about a second."""
+    """dmon sample (_parse_nvidia_dmon) of the given NVIDIA GPUs: from NVML, else one dmon
+    call per 16 GPUs, which run side by side since each one samples for about a second."""
     if not _NVIDIA_SMI or not indices:
         return None
+    library = _nvml()
+    if library is not None:
+        engines = {index: sample for index in indices
+                   if (sample := library.engines(index)) is not None}
+        if engines:
+            return engines
+    return _slow_reading(("dmon", *indices), lambda: _read_nvidia_engines(indices))
+
+
+def _read_nvidia_engines(indices: list[int]) -> dict[int, dict] | None:
     chunks = [indices[start:start + _NVIDIA_DMON_MAX_GPUS]
               for start in range(0, len(indices), _NVIDIA_DMON_MAX_GPUS)]
     processes = []
@@ -1063,6 +1136,11 @@ class GpuSystemMonitor:
         return info
 
     def _poll_nvidia(self) -> dict | None:
+        library = _nvml()
+        if library is not None and self._nvidia_index is not None:
+            result = _nvml_row(library, self._nvidia_index)
+            if result is not None:
+                return _with_nvidia_dmon(result, self._poll_nvidia_dmon())
         # Older drivers lack the PCIe fields: they get the legacy query.
         for fields in (_NVIDIA_FIELDS, _NVIDIA_LEGACY_FIELDS):
             try:
@@ -1078,11 +1156,13 @@ class GpuSystemMonitor:
         return None
 
     def _poll_nvidia_dmon(self) -> dict:
+        library = _nvml()
+        if library is not None and self._nvidia_index is not None:
+            sample = library.engines(self._nvidia_index)
+            if sample is not None:
+                return sample
         try:
-            out = subprocess.check_output(
-                self._nvidia_command("dmon", "-c", "1", "-s", "ut"),
-                text=True, timeout=2, stderr=subprocess.DEVNULL,
-            )
+            out = _nvidia_output(self._nvidia_command("dmon", "-c", "1", "-s", "ut"), timeout=2)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
             return {}
         return next(iter(_parse_nvidia_dmon(out).values()), {})

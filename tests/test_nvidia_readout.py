@@ -57,6 +57,13 @@ class TestPcieLink(unittest.TestCase):
 
 
 class TestDmon(unittest.TestCase):
+    def setUp(self):
+        system_info.clear_nvidia_cache()
+        # These test the nvidia-smi path; NVML has tests of its own.
+        patcher = mock.patch.object(system_info, "_nvml", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_engines_jpeg_and_pcie_throughput(self):
         sample = _parse_nvidia_dmon(DMON_UT)[0]
         self.assertEqual(sample["engines"], {"3D": 12.0, "Memory Controller": 5.0,
@@ -90,3 +97,72 @@ class TestDmon(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+PMON = """\
+# gpu         pid   type     sm    mem    enc    dec    jpg    ofa    command
+# Idx           #    C/G      %      %      %      %      %      %    name
+    0        4242     C     30      5      -      -      -      -    python3
+"""
+
+
+class TestNvidiaCache(unittest.TestCase):
+    """nvidia-smi costs about 40 ms of CPU per start: the per-process numbers and the dmon
+    sample are read once per NVIDIA_SLOW_MAX_AGE, however many callers ask."""
+
+    def setUp(self):
+        system_info.clear_nvidia_cache()
+        # These test the nvidia-smi path; NVML has tests of its own.
+        patcher = mock.patch.object(system_info, "_nvml", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(system_info.clear_nvidia_cache)
+
+    @staticmethod
+    def _check_output(command, **_kwargs):
+        if "pmon" in command:
+            return PMON
+        return "4242, 512\n"
+
+    def _monitor(self):
+        monitor = system_info.GpuMonitor.__new__(system_info.GpuMonitor)
+        monitor._nvidia = "/usr/bin/nvidia-smi"
+        return monitor
+
+    def test_two_callers_share_one_nvidia_smi_round(self):
+        # The process list and the VMs tab each have their own GpuMonitor.
+        first, second = self._monitor(), self._monitor()
+        with mock.patch.object(system_info.subprocess, "check_output",
+                               side_effect=self._check_output) as called:
+            self.assertEqual(first._poll_nvidia(), {4242: {"gpu_percent": 30.0, "vram_mb": 512.0}})
+            self.assertEqual(second._poll_nvidia(), {4242: {"gpu_percent": 30.0, "vram_mb": 512.0}})
+        self.assertEqual(called.call_count, 2)  # pmon and query-compute-apps, once each
+
+    def test_read_again_once_the_answer_is_old(self):
+        monitor = self._monitor()
+        with mock.patch.object(system_info, "NVIDIA_SLOW_MAX_AGE", 0.0), \
+                mock.patch.object(system_info.subprocess, "check_output",
+                                  side_effect=self._check_output) as called:
+            monitor._poll_nvidia()
+            monitor._poll_nvidia()
+        self.assertEqual(called.call_count, 4)
+
+    def test_a_failed_call_is_not_remembered(self):
+        monitor = self._monitor()
+        failure = system_info.subprocess.CalledProcessError(9, "nvidia-smi")
+        with mock.patch.object(system_info.subprocess, "check_output", side_effect=failure):
+            self.assertEqual(monitor._poll_nvidia(), {})
+        with mock.patch.object(system_info.subprocess, "check_output",
+                               side_effect=self._check_output):
+            self.assertEqual(monitor._poll_nvidia()[4242]["gpu_percent"], 30.0)
+
+    def test_callers_get_their_own_copy_of_the_engines(self):
+        with mock.patch.object(system_info, "_NVIDIA_SMI", "/usr/bin/nvidia-smi"), \
+                mock.patch.object(system_info, "_read_nvidia_engines",
+                                  return_value={0: {"engines": {"3D": 12.0}}}) as read:
+            first = system_info._nvidia_engines_all([0, 1])
+            first[0]["engines"]["3D"] = 99.0
+            second = system_info._nvidia_engines_all([0, 1])
+        read.assert_called_once()
+        self.assertEqual(second[0]["engines"]["3D"], 12.0)
+

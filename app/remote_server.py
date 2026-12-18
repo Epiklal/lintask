@@ -39,6 +39,14 @@ _LEGACY_CLIENT_LANGUAGE = "de"
 _NEWER_PROCESS_FIELDS = ("swap_mb", "disk_mb_s", "net_mbit_s")
 # Parallel clients share one collection instead of each starting their own.
 SNAPSHOT_CACHE_SECONDS = 0.25
+# Parts of a snapshot that change slowly or cost the most are collected at most this
+# often, however often clients ask; the graphs (CPU, memory, GPU, disks, network) are
+# fresh in every snapshot. The process list costs the most: every process is read from
+# /proc and `ss` runs for the network column.
+PROCESS_LIST_SECONDS = 1.0
+DOCKER_SECONDS = 2.0
+SERVICES_SECONDS = 5.0
+AUTOSTART_SECONDS = 30.0
 # Read instead of --token, because a command line is visible to every user in `ps`.
 TOKEN_ENV = "LINTASK_SERVER_TOKEN"
 MIN_TOKEN_LENGTH = 16
@@ -125,6 +133,22 @@ def make_benchmark_runner(list_disks, worker_class):
         return response
 
     return run_benchmark
+
+
+def at_most_every(seconds: float, read):
+    """read(), at most once per `seconds`; in between its last result. Not locked: it is
+    only called from the collection that shared_snapshot runs under its lock."""
+    last_value = None
+    read_at = 0.0
+
+    def get():
+        nonlocal last_value, read_at
+        if last_value is None or time.monotonic() - read_at >= seconds:
+            last_value = read()
+            read_at = time.monotonic()
+        return last_value
+
+    return get
 
 
 def shared_snapshot(collect, max_age: float = SNAPSHOT_CACHE_SECONDS):
@@ -384,6 +408,16 @@ class MonitoringHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class _MonitoringServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address) -> None:
+        # A client that hangs up before the answer is out (window closed, its timeout ran
+        # out) is nothing to report; without this every such request puts a traceback
+        # into the journal.
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def _stop_on_signal(_signal_number, _frame) -> None:
     # Ends serve_forever() the same way as Ctrl+C, so everything is closed cleanly.
     raise KeyboardInterrupt
@@ -460,7 +494,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
         parsed = parse_dmi_memory(hardware.dmi_text) if hardware.dmi_text else None
         return asdict(parsed) if parsed and parsed.slots_total else None
 
-    def full_snapshot() -> dict:
+    def process_list() -> tuple[list[dict], dict]:
         process_worker._sync_process_table()
         processes = [asdict(row) for row in process_worker._collect_rows()]
         # Older clients refuse a row with a field they don't know, so newer fields travel
@@ -470,7 +504,21 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
             process_extras[str(row["pid"])] = {
                 key: row.pop(key) for key in _NEWER_PROCESS_FIELDS
             }
-        docker_rows, docker_error = docker_worker._collect_rows()
+        return processes, process_extras
+
+    def docker_list() -> tuple[list[dict], str]:
+        rows, error = docker_worker._collect_rows()
+        return [asdict(row) for row in rows], error
+
+    slow_processes = at_most_every(PROCESS_LIST_SECONDS, process_list)
+    slow_docker = at_most_every(DOCKER_SECONDS, docker_list)
+    slow_services = at_most_every(SERVICES_SECONDS, service_worker._fetch)
+    slow_autostart = at_most_every(
+        AUTOSTART_SECONDS, lambda: [asdict(entry) for entry in list_autostart_entries()])
+
+    def full_snapshot() -> dict:
+        processes, process_extras = slow_processes()
+        docker_rows, docker_error = slow_docker()
         # None: no Proxmox host, so the client hides its VMs tab.
         vm_rows, vm_error = vm_worker._collect_rows() if vm_worker.available() else (None, "")
         gpus = poll_gpus(gpu_monitors)
@@ -499,12 +547,12 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
             "process_extras": process_extras,
             "sensors": list_hardware_sensors(),
             "ram_sensors": list_ram_sensors(),
-            "services": service_worker._fetch(),
-            "docker": [asdict(row) for row in docker_rows],
+            "services": slow_services(),
+            "docker": docker_rows,
             "docker_error": docker_error,
             "vms": None if vm_rows is None else [asdict(row) for row in vm_rows],
             "vms_error": vm_error,
-            "autostart": [asdict(entry) for entry in list_autostart_entries()],
+            "autostart": slow_autostart(),
             "disks": disks,
             "disk_io": {disk["device"]: io_counters[disk["device"]]
                         for disk in disks if disk["device"] in io_counters},
@@ -524,7 +572,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
     MonitoringHandler.token = token
     MonitoringHandler.accept_codes = managed
     try:
-        server = ThreadingHTTPServer((host, port), MonitoringHandler)
+        server = _MonitoringServer((host, port), MonitoringHandler)
     except OSError as error:
         print(tr("The server could not use port {port}: {error}", port=port,
                  error=error.strerror or error), file=sys.stderr, flush=True)
