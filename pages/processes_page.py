@@ -227,7 +227,7 @@ class ProcessTableModel(QAbstractTableModel):
         self._sort_column = 0
         self._sort_order = Qt.AscendingOrder
         self._current_user = getpass.getuser()
-        self._cpu_count = psutil.cpu_count(logical=True) or 1
+        self._remote_cpu_count: int | None = None  # None: the processes of this PC
         self._totals: dict[int, str] = {}
         self._ram_speed_mhz: int | None = None
         self._win11 = False
@@ -249,6 +249,9 @@ class ProcessTableModel(QAbstractTableModel):
         if mhz != self._ram_speed_mhz:
             self._ram_speed_mhz = mhz
             self.headerDataChanged.emit(Qt.Horizontal, _RAM, _RAM)
+
+    def set_remote_cpu_count(self, count: int | None) -> None:
+        self._remote_cpu_count = count
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return len(self._rows)
@@ -384,7 +387,9 @@ class ProcessTableModel(QAbstractTableModel):
                        swap_percent: float | None, disk_percent: float | None = None,
                        net_mbit_s: float | None = None) -> None:
         """Overall usage printed above the column names, like Windows 10's "7% / CPU"."""
-        cpu = min(100.0, sum(row.cpu_percent for row in rows) / self._cpu_count)
+        # Asked every time: CPUs can be switched off and on while Lintask runs.
+        cpu_count = self._remote_cpu_count or psutil.cpu_count(logical=True) or 1
+        cpu = min(100.0, sum(row.cpu_percent for row in rows) / cpu_count)
         memory_mb = sum(row.memory_mb for row in rows)
         swap_values = [row.swap_mb for row in rows if row.swap_mb is not None]
         gpu_values = [row.gpu_percent for row in rows if row.gpu_percent is not None]
@@ -775,10 +780,11 @@ class ProcessesPage(QWidget):
             self.model.set_ram_speed(mhz)
 
     def set_remote_rows(self, rows: list[dict] | None, extras: dict | None = None,
-                        ram_speed_mhz: int | None = None) -> None:
+                        ram_speed_mhz: int | None = None, cpu_count: int | None = None) -> None:
         if rows is None:
             if self._remote_enabled:
                 self._remote_enabled = False
+                self.model.set_remote_cpu_count(None)
                 self._on_selection_changed()
                 self.model.set_ram_speed(self._local_ram_speed)
                 self._start_worker()
@@ -788,6 +794,7 @@ class ProcessesPage(QWidget):
             self._on_selection_changed()
             self._stop_worker()
         self.model.set_ram_speed(ram_speed_mhz)
+        self.model.set_remote_cpu_count(cpu_count)
         extras = extras or {}
         self._on_rows_ready([_remote_row(row, extras.get(str(row.get("pid")))) for row in rows])
 
@@ -830,7 +837,9 @@ class ProcessesPage(QWidget):
 
     def _end_selected_task(self) -> None:
         indexes = self.table.selectionModel().selectedRows()
-        rows = self.model.rows_at(indexes[0].row()) if indexes else []
+        self._end_task(self.model.rows_at(indexes[0].row()) if indexes else [])
+
+    def _end_task(self, rows: list[ProcessRow]) -> None:
         if not rows or self._remote_enabled:
             return
         if len(rows) == 1:
@@ -856,7 +865,8 @@ class ProcessesPage(QWidget):
         if self._remote_enabled:
             end_action.setEnabled(False)
             end_action.setToolTip(tr(_REMOTE_ACTION_HINT))
-        end_action.triggered.connect(self._end_selected_task)
+        # Not the selection: the row of a program with several processes can't be selected.
+        end_action.triggered.connect(lambda: self._end_task(rows))
         location_action = menu.addAction(tr("Open file location"))
         location = None if self._remote_enabled else _executable_folder(rows[0].pid)
         location_action.setEnabled(location is not None)

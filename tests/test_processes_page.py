@@ -1,5 +1,6 @@
 """Tests for the Processes tab: the RAM and swap columns and moving a program to swap."""
 import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -17,6 +18,7 @@ from pages import processes_page
 from pages.processes_page import (COLUMNS, NOTE_ROLE, TOTAL_ROLE, ProcessesPage,
                                   ProcessTableModel, _remote_row)
 
+CPU_COLUMN = 2
 RAM_COLUMN = 3
 SWAP_COLUMN = 4
 DISK_COLUMN = 5
@@ -200,6 +202,18 @@ class DiskAndNetworkColumnsTest(unittest.TestCase):
         self.assertEqual(model.headerData(NETWORK_COLUMN, Qt.Horizontal, TOTAL_ROLE),
                          "250 Mbit/s")
 
+    def test_the_cpu_load_of_a_server_uses_its_own_threads(self):
+        row = make_row()
+        row.cpu_percent = 200.0
+        model = make_model([row])
+        with mock.patch.object(processes_page.psutil, "cpu_count", return_value=32):
+            model.set_remote_cpu_count(4)
+            model.set_rows([row])
+            self.assertEqual(model.headerData(CPU_COLUMN, Qt.Horizontal, TOTAL_ROLE), "50%")
+            model.set_remote_cpu_count(None)
+            model.set_rows([row])
+            self.assertEqual(model.headerData(CPU_COLUMN, Qt.Horizontal, TOTAL_ROLE), "6%")
+
     def test_ram_header_names_the_ram_speed(self):
         model = make_model([make_row()])
         self.assertIsNone(model.headerData(RAM_COLUMN, Qt.Horizontal, NOTE_ROLE))
@@ -257,6 +271,26 @@ class SelectionTest(unittest.TestCase):
                 Qt.NoModifier))
         self.assertIsNone(self.page._selected_pid())
         self.assertFalse(self.page.end_task_btn.isEnabled())
+
+    def test_end_task_of_a_program_ends_all_its_processes(self):
+        self.page.model._current_user = "someone"
+        self.page._on_rows_ready([make_row(pid=pid, name="twin") for pid in (11, 12)])
+        table = self.page.table
+        point = table.visualRect(self.page.model.index(row_of(self.page.model, "twin"), 0)).center()
+
+        class Menu(processes_page.QMenu):
+            def exec(self, _position):
+                next(a for a in self.actions() if a.text() == "End task").trigger()
+
+        with mock.patch.object(processes_page, "QMenu", Menu), \
+                mock.patch.object(processes_page, "_executable_folder", return_value=None), \
+                mock.patch.object(processes_page.QMessageBox, "question",
+                                  return_value=QMessageBox.Yes) as question, \
+                mock.patch.object(processes_page, "kill_processes",
+                                  return_value=(True, "")) as kill:
+            self.page._show_context_menu(point)
+        self.assertIn("all 2 processes", question.call_args.args[2])
+        kill.assert_called_once_with([11, 12])
 
     def test_escape_deselects(self):
         self.fill()
@@ -331,6 +365,20 @@ class ProcessNetworkTest(unittest.TestCase):
                 mock.patch("app.system_info.time.monotonic", side_effect=lambda: next(clock)):
             self.assertEqual(sampler.poll(), {})
             self.assertEqual(sampler.poll(), {42: 1.0})  # 125000 bytes in 1 s = 1 Mbit/s
+
+    def test_a_cut_process_name_does_not_end_the_list(self):
+        # Linux cuts names at 15 bytes: the last byte here is half a character.
+        with tempfile.TemporaryDirectory() as folder:
+            script = os.path.join(folder, "ss")
+            with open(script, "w", encoding="utf-8") as file:
+                file.write("#!/bin/sh\nprintf 'ESTAB 0 0 1.1.1.1:1 2.2.2.2:2 "
+                           "users:((\"\\303\\244\\303\",pid=42,fd=7))\\n"
+                           "\\t cubic bytes_sent:1 bytes_received:1\\n'\n")
+            os.chmod(script, 0o755)
+            sampler = ProcessNetworkSampler()
+            sampler._ss = script
+            self.assertEqual(sampler.poll(), {})
+            self.assertEqual(sampler._previous, {("1.1.1.1:1", "2.2.2.2:2"): (42, 2)})
 
     def test_the_own_process_has_a_disk_value(self):
         worker = ProcessWorker()

@@ -8,6 +8,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from app import system_info  # noqa: E402
@@ -249,6 +250,60 @@ class TestPerformancePageShowsTheServer(EnglishTestCase):
             page._tick()
         self.assertEqual(len(page._core_charts), 32)
         self.assertEqual(len(page._ccd_charts), 2)
+
+    def test_rates_follow_the_answers_and_not_the_ticks(self):
+        from pages import performance_page
+
+        page = self.make_page()
+        with mock.patch.object(performance_page, "RemoteSnapshotWorker"):
+            page.set_remote_connection(True, "server", 8765, "secret")
+        self.addCleanup(setattr, page, "_remote_worker", None)
+        clock = mock.Mock(return_value=100.0)
+        received = []
+        with mock.patch.object(performance_page.time, "monotonic", clock):
+            for second in (0, 1, 2):
+                clock.return_value = 100.0 + second
+                system = dict(system_info.system_snapshot(), net_sent=0,
+                              net_recv=5 * 10 ** 12 + second * 125_000)
+                page._on_remote_snapshot_ready(self.remote_payload(
+                    system=system, disk_io={"sda": {"read_bytes": second * 1024 ** 2,
+                                                    "write_bytes": 0, "busy_time_ms": 0}}))
+                for _ in range(2):  # two ticks per answer
+                    page._tick()
+                    received.append(page._history["network"][-1])
+        # 1 Mbit/s all the time: no zeros in between, no peak from this PC's counters.
+        self.assertEqual(received[2:], [1000.0] * 4)
+        self.assertEqual(max(page._history["network"]), 1000.0)
+        self.assertIn("Read: 1.0 MB/s", page._last_text[page._disk_keys[0]])
+
+    def test_an_unreachable_server_is_named_instead_of_values(self):
+        from pages import performance_page
+
+        page = self.make_page()
+        page._remote_enabled = True
+        samples = mock.Mock(side_effect=AssertionError("this PC must not be shown"))
+        with mock.patch.object(performance_page, "system_snapshot", samples):
+            page._tick()  # nothing received yet
+            page._on_remote_error("timed out")
+            with mock.patch.object(page.detail_info, "set_text") as set_text:
+                page._tick()
+            set_text.assert_called_once_with("Remote server unreachable: timed out")
+        page._on_remote_snapshot_ready(self.remote_payload())
+        page._tick()
+        self.assertEqual(page._remote_error, "")
+
+    def test_an_answer_after_disconnecting_is_dropped(self):
+        from app.remote_client import RemoteSnapshotWorker
+
+        page = self.make_page()
+        worker = RemoteSnapshotWorker("server", 8765, parent=page)
+        worker.snapshotReady.connect(page._on_remote_snapshot_ready, Qt.QueuedConnection)
+        page._remote_worker = worker
+        page._remote_enabled = True
+        worker.snapshotReady.emit(self.remote_payload())
+        page.set_remote_connection(False, "", 0, "")
+        QApplication.processEvents()
+        self.assertIsNone(page._remote_snapshot)
 
     def test_disk_details_list_the_mount_points(self):
         page = self.make_page()

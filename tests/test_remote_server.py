@@ -405,6 +405,24 @@ class TestSharedSnapshot(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertEqual(results, [{"calls": 1}] * 8)
 
+    def test_all_collections_run_in_one_thread(self):
+        # psutil.cpu_percent() measures since the last call of the same thread.
+        snapshot = remote_server.shared_snapshot(
+            lambda: {"thread": threading.get_ident()}, max_age=0)
+        seen = []
+        all_asked = threading.Barrier(3)
+
+        def request():
+            seen.append(snapshot()["thread"])
+            all_asked.wait()  # still alive, so no thread id is used twice
+
+        threads = [threading.Thread(target=request) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(set(seen)), 1)
+
     def test_old_data_is_collected_again(self):
         collect = mock.Mock(side_effect=[{"n": 1}, {"n": 2}])
         snapshot = remote_server.shared_snapshot(collect, max_age=0)

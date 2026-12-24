@@ -219,8 +219,12 @@ class DockerPage(QWidget):
         self.worker.start()
 
     def set_remote_docker(self, rows: list[dict] | None, error: str = "") -> None:
+        was_remote = self._remote_rows is not None
         self._remote_rows = rows
         if rows is None:
+            if was_remote:
+                # The server's containers must not pass for this PC's.
+                self._on_rows_ready([])
             self._on_selection_changed()
             if self.worker is None or not self.worker.isRunning():
                 self._start_worker()
