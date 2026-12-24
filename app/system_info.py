@@ -26,6 +26,7 @@ from PySide6.QtCore import QThread, Signal
 
 from app.hardware_setup import smart_helper, sudo_helper
 from app.i18n import N_
+from app.login_autostart import autostart_dir
 from app.smart_info import parse_smartctl
 
 # A leftover nvidia-smi is useless while nouveau drives the card (no NVIDIA module).
@@ -308,8 +309,11 @@ class GpuMonitor:
                 except ValueError:
                     continue
                 sm = parts[3]
-                usage.setdefault(pid, {})["gpu_percent"] = (
-                    float(sm) if sm.replace(".", "", 1).isdigit() else 0.0
+                # A process has one line per GPU it uses: the busiest one counts.
+                entry = usage.setdefault(pid, {})
+                entry["gpu_percent"] = max(
+                    entry.get("gpu_percent", 0.0),
+                    float(sm) if sm.replace(".", "", 1).isdigit() else 0.0,
                 )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
             pass
@@ -329,7 +333,8 @@ class GpuMonitor:
                     vram_mb = float(parts[1])
                 except ValueError:
                     continue
-                usage.setdefault(pid, {})["vram_mb"] = vram_mb
+                entry = usage.setdefault(pid, {})
+                entry["vram_mb"] = entry.get("vram_mb", 0.0) + vram_mb
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
             pass
         return usage
@@ -1557,6 +1562,7 @@ class CcdPowerMonitor:
         self._next_check = 0.0
         self._stopped = False
         self._core_cpus: dict[int, bool] = {}
+        self._online: str | None = None
 
     @staticmethod
     def _helper_identity(helper: str) -> tuple | None:
@@ -1569,6 +1575,14 @@ class CcdPowerMonitor:
     def _ensure_running(self) -> None:
         if self._stopped or not self._amd:
             return
+        online = _read_sysfs_str(f"{self._cpu_base}/online")
+        if online != self._online:
+            # CPUs were switched off or on. The helper reads the CPUs it found at its start:
+            # it ends when one of them goes away and never sees one that comes back.
+            self._online = online
+            self._core_cpus.clear()
+            self._next_check = 0.0
+            self._end_process()
         if self._process is not None:
             if self._process.poll() is None:
                 return
@@ -1600,6 +1614,8 @@ class CcdPowerMonitor:
         previous = None
         try:
             for line in process.stdout:
+                if self._process not in (None, process):
+                    return  # replaced; closing the pipe ends the helper if nothing else did
                 sample = parse_energy_sample(line)
                 if sample is None:
                     continue
@@ -1613,7 +1629,8 @@ class CcdPowerMonitor:
         finally:
             process.stdout.close()
         with self._lock:
-            self._watts = {}
+            if self._process in (None, process):
+                self._watts = {}
 
     def _is_first_thread(self, cpu: int) -> bool:
         """Both threads of a core read the same register; only the first one counts."""
@@ -1639,15 +1656,23 @@ class CcdPowerMonitor:
 
     def stop(self) -> None:
         self._stopped = True
-        process, self._process = self._process, None
+        process = self._end_process()
         if process is None:
             return
-        # The helper runs as root, so only sudo, which forwards the signal, can end it.
         try:
-            process.terminate()
             process.wait(timeout=1)
-        except (OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
             pass
+
+    def _end_process(self) -> subprocess.Popen | None:
+        process, self._process = self._process, None
+        if process is not None:
+            # The helper runs as root, so only sudo, which forwards the signal, can end it.
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        return process
 
 
 def read_dmi_memory() -> str | None:
@@ -2160,7 +2185,9 @@ class ProcessNetworkSampler:
             return {}
         try:
             text = subprocess.run(
-                [self._ss, "-tinpH"], capture_output=True, text=True, timeout=2,
+                # Linux cuts process names at 15 bytes, also in the middle of a character.
+                [self._ss, "-tinpH"], capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=2,
             ).stdout
         except (subprocess.TimeoutExpired, OSError):
             return {}
@@ -2634,7 +2661,7 @@ def kill_processes(pids: list[int]) -> tuple[bool, str]:
     return True, ""
 
 
-_AUTOSTART_USER_DIR = os.path.expanduser("~/.config/autostart")
+_AUTOSTART_USER_DIR = str(autostart_dir())
 
 
 def _autostart_system_dirs() -> list[str]:
@@ -2678,7 +2705,8 @@ def list_autostart_entries() -> list[AutostartEntry]:
     """Merge system (/etc/xdg/autostart, $XDG_CONFIG_DIRS) and user (~/.config/autostart)
     autostart entries; a user file with the same name overrides the system one, per spec."""
     candidates: dict[str, tuple[str, str]] = {}
-    for directory in _autostart_system_dirs():
+    # The first folder of $XDG_CONFIG_DIRS matters most, so it is read last.
+    for directory in reversed(_autostart_system_dirs()):
         try:
             for fn in os.listdir(directory):
                 if fn.endswith(".desktop"):
@@ -2730,26 +2758,33 @@ def set_autostart_enabled(entry: AutostartEntry, enabled: bool) -> tuple[bool, s
             if not os.path.exists(target_path):
                 shutil.copyfile(entry.path, target_path)
 
-        with open(target_path, encoding="utf-8", errors="replace") as f:
+        # surrogateescape: bytes that are not UTF-8 are written back unchanged.
+        with open(target_path, encoding="utf-8", errors="surrogateescape") as f:
             lines = f.readlines()
 
+        # Every desktop follows Hidden; KDE, Xfce and systemd ignore the GNOME key.
+        flags = ["X-GNOME-Autostart-enabled=true\n"] if enabled else [
+            "Hidden=true\n", "X-GNOME-Autostart-enabled=false\n"]
         new_lines = []
         in_section = False
         for line in lines:
             stripped = line.strip()
             if stripped.startswith("["):
                 in_section = stripped == "[Desktop Entry]"
-                new_lines.append(line)
+                new_lines.append(line if line.endswith("\n") else line + "\n")
+                if in_section:
+                    # Right below the heading: at the end of the file they would belong
+                    # to the last section, e.g. a [Desktop Action ...].
+                    new_lines += flags
                 continue
-            if in_section and stripped.startswith(("Hidden=", "X-GNOME-Autostart-enabled=")):
-                continue  # dropped; the flag below is the single source of truth
+            if in_section and stripped.partition("=")[0].strip() in (
+                    "Hidden", "X-GNOME-Autostart-enabled"):
+                continue  # dropped; the flags above are the single source of truth
             new_lines.append(line)
+        if not any(line in flags for line in new_lines):
+            return False, N_("Invalid autostart entry")
 
-        if new_lines and not new_lines[-1].endswith("\n"):
-            new_lines[-1] += "\n"
-        new_lines.append(f"X-GNOME-Autostart-enabled={'true' if enabled else 'false'}\n")
-
-        with open(target_path, "w", encoding="utf-8") as f:
+        with open(target_path, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.writelines(new_lines)
         return True, ""
     except OSError as exc:
