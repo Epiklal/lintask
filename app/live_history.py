@@ -61,6 +61,11 @@ class LiveHistory:
                 history.clear()
                 history.extend([0.0] * self._points)
 
+    def restart_rates(self) -> None:
+        """Forget the last counters: the next ones come from another computer."""
+        self._prev_net = None
+        self._prev_disk_io.clear()
+
     def network_rates(self, sent: int, recv: int, elapsed: float) -> tuple[float, float] | None:
         """Send and receive in KBit/s since the previous call; None on the first one."""
         previous, self._prev_net = self._prev_net, (sent, recv)
@@ -81,8 +86,9 @@ class LiveHistory:
             if prev.get("busy_time_ms") is not None and io_now.get("busy_time_ms") is not None:
                 busy = io_now["busy_time_ms"] - prev["busy_time_ms"]
                 active = _clamp(busy / (elapsed * 1000) * 100)
-            read = (io_now["read_bytes"] - prev["read_bytes"]) / (1024 * 1024) / elapsed
-            write = (io_now["write_bytes"] - prev["write_bytes"]) / (1024 * 1024) / elapsed
+            # Never below 0: the counters start again when a server is rebooted.
+            read = max(0, io_now["read_bytes"] - prev["read_bytes"]) / (1024 * 1024) / elapsed
+            write = max(0, io_now["write_bytes"] - prev["write_bytes"]) / (1024 * 1024) / elapsed
         self._prev_disk_io[device] = io_now
         return active, read, write
 

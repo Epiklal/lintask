@@ -5,6 +5,7 @@ import html
 import math
 import re
 import sqlite3
+import time
 from collections import deque
 
 import psutil
@@ -495,6 +496,10 @@ class PerformancePage(QWidget):
         self._remote_snapshot: dict | None = None
         self._remote_worker: RemoteSnapshotWorker | None = None
         self._remote_enabled = False
+        self._remote_error = ""  # shown instead of the values while the server can't be read
+        self._remote_arrived = 0.0  # when _remote_snapshot came in
+        self._remote_ticked = 0.0  # the _remote_arrived of the last tick
+        self._remote_rates: dict[str, tuple | None] = {}
         self._gpu_worker = GpuSystemWorker(parent=self)
         self._gpu_worker.snapshotReady.connect(self._on_gpu_snapshot_ready)
         self._gpu_worker.start()
@@ -1100,7 +1105,7 @@ class PerformancePage(QWidget):
                       self.axis_bottom_left, self.axis_bottom_right):
             label.setVisible(self._kind(key) != "gpu")
         self._update_axis_max()
-        self.detail_info.set_text(self._last_text[key])
+        self.detail_info.set_text(self._remote_error or self._last_text[key])
         self.core_toggle_btn.setVisible(key == "cpu")
         self.detail_stack.setCurrentIndex(1 if key == "memory" and self._memory_view else 0)
         self._update_chart_stack()
@@ -1149,7 +1154,16 @@ class PerformancePage(QWidget):
         if not self._remote_enabled:
             self._latest_gpus = list(gpus)
 
+    def _from_ended_connection(self) -> bool:
+        """Whether the current signal was still queued when its connection was ended."""
+        sender = self.sender()
+        return isinstance(sender, RemoteSnapshotWorker) and sender is not self._remote_worker
+
     def _on_remote_snapshot_ready(self, payload: dict) -> None:
+        if self._from_ended_connection():
+            return
+        self._remote_error = ""
+        self._remote_arrived = time.monotonic()
         self._remote_snapshot = payload
         # Servers before multi-GPU support only send "gpu".
         gpus = payload.get("gpus")
@@ -1189,8 +1203,10 @@ class PerformancePage(QWidget):
         self._rebuild_ccd_charts(groups)
 
     def _on_remote_error(self, message: str) -> None:
-        if self._selected == "cpu":
-            self.detail_info.set_text(tr("Remote server unreachable: {message}", message=message))
+        if self._from_ended_connection():
+            return
+        self._remote_error = tr("Remote server unreachable: {message}", message=message)
+        self.detail_info.set_text(self._remote_error)
 
     def set_remote_connection(self, enabled: bool, host: str, port: int, token: str) -> None:
         self._remote_enabled = enabled
@@ -1200,6 +1216,10 @@ class PerformancePage(QWidget):
             self._remote_worker.deleteLater()
             self._remote_worker = None
         self._remote_snapshot = None
+        self._remote_error = ""
+        self._remote_ticked = 0.0
+        self._remote_rates.clear()
+        self._live.restart_rates()
         if not enabled:
             self._latest_gpus = []
             self._ensure_gpu_tiles(self._gpu_worker.gpu_count)
@@ -1234,7 +1254,24 @@ class PerformancePage(QWidget):
         self._smart_worker.snapshotReady.connect(self._on_smart_disk_snapshot_ready)
         self._smart_worker.start()
 
+    def _remote_elapsed(self) -> float:
+        """Seconds between the server's last two answers that were drawn; 0 while it has not
+        answered again. It answers at its own pace, not with every tick."""
+        last, self._remote_ticked = self._remote_ticked, self._remote_arrived
+        return self._remote_arrived - last if last else self.timer.interval() / 1000
+
+    def _remote_rate(self, key: str, read, elapsed: float):
+        """read(), or its last result while there is no new answer from the server."""
+        if elapsed > 0 or key not in self._remote_rates:
+            self._remote_rates[key] = read()
+        return self._remote_rates[key]
+
     def _tick(self) -> None:
+        if self._remote_enabled and (self._remote_error or self._remote_snapshot is None):
+            # This PC's values or the server's old ones would pass for its current ones.
+            if self._remote_error:
+                self.detail_info.set_text(self._remote_error)
+            return
         remote_system = (self._remote_snapshot or {}).get("system")
         snap = remote_system if remote_system is not None else system_snapshot()
 
@@ -1251,9 +1288,13 @@ class PerformancePage(QWidget):
             chart.update()
 
         elapsed = self.timer.interval() / 1000
-
         sent_rate = recv_rate = None
-        rates = self._live.network_rates(snap["net_sent"], snap["net_recv"], elapsed)
+        if remote_system is not None:
+            elapsed = self._remote_elapsed()
+            rates = self._remote_rate("network", lambda: self._live.network_rates(
+                snap["net_sent"], snap["net_recv"], elapsed), elapsed)
+        else:
+            rates = self._live.network_rates(snap["net_sent"], snap["net_recv"], elapsed)
         if rates is not None:
             sent_rate, recv_rate = rates
             self._history["network"].append(recv_rate)
@@ -1401,8 +1442,8 @@ class PerformancePage(QWidget):
             # Everything about a server's disk comes from the server: this PC may have a
             # disk of the same name, whose counters, usage and SMART values don't belong here.
             io_now = ((self._remote_snapshot or {}).get("disk_io") or {}).get(device)
-            active_percent, read_rate, write_rate = self._live.disk_rates(
-                f"remote:{device}", io_now, elapsed)
+            active_percent, read_rate, write_rate = self._remote_rate(
+                f"disk:{device}", lambda: self._live.disk_rates(f"remote:{device}", io_now, elapsed), elapsed)
             used_bytes, total_bytes = disk.get("used_bytes") or 0, disk.get("total_bytes") or 0
             # Checked, because a server may send anything in place of the numbers.
             smart = clean_smart(disk.get("smart"))

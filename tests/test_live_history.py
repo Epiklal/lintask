@@ -98,6 +98,13 @@ class TestLiveHistory(unittest.TestCase):
         self.assertEqual(list(live.series("memory:ram")), [0.0, 0.0, 0.0, 25.0, 25.0])
         self.assertEqual(live.series("memory:swap")[-1], 25.0)
 
+    def test_a_restarted_server_gives_no_negative_rates(self):
+        live = LiveHistory()
+        before = {"read_bytes": 10 ** 9, "write_bytes": 10 ** 9, "busy_time_ms": 10 ** 6}
+        live.disk_rates("sda", before, 1.0)
+        after = {"read_bytes": 0, "write_bytes": 0, "busy_time_ms": 0}
+        self.assertEqual(live.disk_rates("sda", after, 1.0), (0.0, 0.0, 0.0))
+
 
 class TestPagesKeepTheirGraphs(unittest.TestCase):
     @classmethod

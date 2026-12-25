@@ -139,6 +139,17 @@ class TestPerGpuQueries(unittest.TestCase):
         command = monitor._nvidia_command("--query-gpu=name", "--format=csv")
         self.assertEqual(command[-2:], ["-i", "1"])
 
+    def test_a_process_on_two_nvidia_gpus_keeps_both(self):
+        pmon = ("# gpu         pid   type     sm    mem    enc    dec    jpg    ofa    command\n"
+                "    0       4242    C+G     87     10      -      -      -      -    game\n"
+                "    1       4242      G      -      -      -      -      -      -    game\n")
+        monitor = GpuMonitor.__new__(GpuMonitor)
+        monitor._nvidia = "nvidia-smi"
+        poll = getattr(monitor, "_poll_nvidia_smi", monitor._poll_nvidia)
+        with mock.patch.object(system_info.subprocess, "check_output",
+                               side_effect=[pmon, "4242, 1500\n4242, 200\n"]):
+            self.assertEqual(poll(), {4242: {"gpu_percent": 87.0, "vram_mb": 1700.0}})
+
     def test_engine_busy_time_is_split_by_device(self):
         fdinfo = {
             "/proc/10/fdinfo/3": ("drm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\n"

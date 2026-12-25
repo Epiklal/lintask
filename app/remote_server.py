@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -131,6 +132,9 @@ def shared_snapshot(collect, max_age: float = SNAPSHOT_CACHE_SECONDS):
     """Returns `collect` behind one lock: the workers it uses keep state between calls and
     the server handles every request in its own thread. A failed collection is not kept."""
     lock = threading.Lock()
+    # Always the same thread: psutil keeps the last CPU times per thread, so in the threads
+    # of the requests the CPU load was 0 % whenever clients asked at the same time.
+    collector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lintask-snapshot")
     cached = None
     collected_at = 0.0
 
@@ -138,7 +142,7 @@ def shared_snapshot(collect, max_age: float = SNAPSHOT_CACHE_SECONDS):
         nonlocal cached, collected_at
         with lock:
             if cached is None or time.monotonic() - collected_at >= max_age:
-                cached = collect()
+                cached = collector.submit(collect).result()
                 collected_at = time.monotonic()
             return cached
 
