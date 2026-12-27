@@ -29,6 +29,13 @@ def main() -> int:
         # For a server without a desktop, where the button in the settings is out of reach.
         from app.hardware_setup import run_setup_from_cli
         return run_setup_from_cli()
+    if "--cpu-report" in sys.argv[1:]:
+        # Where the CPU time goes on this computer, for a bug report about high CPU use.
+        from app.cpu_report import run_report
+        return run_report()
+    if "--cpu-report-tabs" in sys.argv[1:]:
+        from app.cpu_report import run_tabs
+        return run_tabs()
     if "--server" in sys.argv[1:]:
         server_args = [arg for arg in sys.argv[1:] if arg != "--server"]
         server_from_args(server_args)

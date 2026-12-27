@@ -54,9 +54,20 @@ class SensorsPage(QWidget):
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
-        self.timer.start(1000)
+        # Started by showEvent: a page that is never opened reads no sensors.
         self._remote_sensors = None
         self.refresh()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().showEvent(event)
+        if not self.timer.isActive():
+            self.refresh()
+            self.timer.start(1000)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().hideEvent(event)
+        # Reading every hwmon sensor each second is only worth it while the table is seen.
+        self.timer.stop()
 
     def refresh(self) -> None:
         sensors = self._remote_sensors if self._remote_sensors is not None else list_hardware_sensors()

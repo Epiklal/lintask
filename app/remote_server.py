@@ -466,7 +466,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
         list_gpus,
         list_hardware_sensors,
         list_ram_sensors,
-        poll_gpus,
+        poll_gpus, shared_drm_reading,
         ram_speed_from_dmi,
         read_dmi_memory,
         system_snapshot,
@@ -525,7 +525,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
         docker_rows, docker_error = slow_docker()
         # None: no Proxmox host, so the client hides its VMs tab.
         vm_rows, vm_error = vm_worker._collect_rows() if vm_worker.available() else (None, "")
-        gpus = poll_gpus(gpu_monitors)
+        gpus = poll_gpus(gpu_monitors, shared_drm_reading())
         cpu_power = cpu_power_monitor.poll_watts()
         cpu_power_reason = cpu_power_monitor.unavailable_reason()
         cpu_temps = get_cpu_temperatures()
