@@ -205,6 +205,50 @@ class TestCcdPower(unittest.TestCase):
                 monitor.ccd_watts([[0], [1]])
                 self.assertEqual(popen.call_count, 2)
 
+    def test_helper_is_started_again_after_cpu_hotplug(self):
+        with tempfile.TemporaryDirectory() as base:
+            helper = os.path.join(base, "helper")
+            write(helper, "")
+            write(f"{base}/online", "0-3")
+            monitor = self.make_monitor(base, {0: "0,2", 1: "1,3", 2: "0,2"})
+            monitor._amd = True
+            processes = []
+
+            def start(*_args, **_kwargs):
+                processes.append(mock.Mock(stdout=io.StringIO("")))
+                processes[-1].poll.return_value = None
+                return processes[-1]
+
+            with mock.patch.object(system_info, "sudo_helper", return_value=helper), \
+                    mock.patch.object(system_info.subprocess, "Popen", side_effect=start):
+                monitor.ccd_watts([[0, 2], [1, 3]])
+                monitor.ccd_watts([[0, 2], [1, 3]])
+                self.assertEqual(len(processes), 1)
+                # CPU 3 is switched off: the helper can't read its register and ends.
+                processes[0].poll.return_value = 4
+                write(f"{base}/online", "0-2")
+                monitor.ccd_watts([[0, 2], [1, 3]])
+                self.assertEqual(len(processes), 2)
+                # And back on: the running helper does not know it.
+                write(f"{base}/online", "0-3")
+                write(f"{base}/cpu3/topology/thread_siblings_list", "1,3")
+                monitor.ccd_watts([[0, 2], [1, 3]])
+                processes[1].terminate.assert_called_once()
+                self.assertEqual(len(processes), 3)
+            # CPU 3 had no siblings while it was off, but is no core of its own.
+            monitor._watts = {0: 4.0, 1: 6.0, 2: 4.0, 3: 6.0}
+            monitor._stopped = True
+            self.assertEqual(monitor.ccd_watts([[0, 2], [1, 3]]), [4.0, 6.0])
+
+    def test_replaced_stream_leaves_the_watts_alone(self):
+        monitor = CcdPowerMonitor()
+        monitor._process = mock.Mock()
+        monitor._watts = {0: 5.0}
+        stream = io.StringIO("1000000000 16 0:0\n2000000000 16 0:131072\n")
+        monitor._read_stream(mock.Mock(stdout=stream))
+        self.assertEqual(monitor._watts, {0: 5.0})
+        self.assertTrue(stream.closed)
+
     def test_stream_sets_and_clears_the_watts(self):
         monitor = CcdPowerMonitor()
         seen = []

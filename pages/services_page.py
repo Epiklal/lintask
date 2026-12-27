@@ -122,10 +122,13 @@ class ServicesPage(QWidget):
         self._apply_filter(self.search_box.text())
 
     def set_remote_services(self, rows: list | None) -> None:
+        was_remote = self._remote_rows is not None
         self._remote_rows = rows
         if rows is not None:
             self._stop_worker()
             self._on_services_ready(rows)
+        elif was_remote:
+            self.refresh()  # the server's services must not pass for this PC's
 
     def _apply_filter(self, text: str) -> None:
         text = text.lower()

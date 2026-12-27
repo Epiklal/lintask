@@ -46,6 +46,8 @@ The CPU page has three graph modes: right-click the graph (or the CPU entry on t
 left) → **Change graph to** → *Overall utilization* / *Logical processors* / *CCDs*.
 The **Per core** button switches between the first two. The choice is remembered.
 
+![CCD graphs of a Ryzen 9 5950X while single CCDs are put under load, three times real speed](docs/screenshots/live-cpu-ccds.gif)
+
 | CCDs | Logical processors | Overall utilization |
 | --- | --- | --- |
 | ![One graph per CCD](docs/screenshots/win11-dark-cpu-ccds.png) | ![One graph per logical processor, grouped by CCD](docs/screenshots/win10-light-cpu-threads.png) | ![One graph for the whole CPU](docs/screenshots/win10-dark-cpu-overall.png) |

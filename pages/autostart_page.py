@@ -105,10 +105,16 @@ class AutostartPage(QWidget):
         self._apply_filter(self.search_box.text())
 
     def set_remote_autostart(self, entries: list[dict] | None) -> None:
-        self._remote_entries = entries
-        if entries is not None:
+        was_remote = self._remote_entries is not None
+        self._remote_entries = (None if entries is None
+                                else [AutostartEntry(**entry) for entry in entries])
+        if self._remote_entries is not None:
             self._stop_worker()
-            self._on_entries_ready([AutostartEntry(**entry) for entry in entries])
+            self._on_entries_ready(self._remote_entries)
+        elif was_remote:
+            # The server's entries can't be switched here, so they go away at once.
+            self._on_entries_ready([])
+            self.refresh()
 
     def _apply_filter(self, text: str) -> None:
         text = text.lower()

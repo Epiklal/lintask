@@ -1307,7 +1307,8 @@ class MainWindow(QMainWindow):
             return
         self.processes_page.set_remote_rows(payload.get("processes"),
                                             payload.get("process_extras"),
-                                            payload.get("ram_speed_mhz"))
+                                            payload.get("ram_speed_mhz"),
+                                            (payload.get("system") or {}).get("cpu_cores_logical"))
         self.memory_page.set_remote_data(payload)
         self.sensors_page.set_remote_sensors(payload.get("sensors"))
         self.services_page.set_remote_services(payload.get("services"))
