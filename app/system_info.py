@@ -3,6 +3,7 @@ so the process list never stalls the UI thread, no matter how many processes exi
 """
 from __future__ import annotations
 
+import copy
 import ctypes
 import fcntl
 import functools
@@ -25,6 +26,7 @@ import psutil
 from PySide6.QtCore import QThread, Signal
 
 from app.hardware_setup import smart_helper, sudo_helper
+from app import nvml, tcp_diag
 from app.i18n import N_
 from app.login_autostart import autostart_dir
 from app.smart_info import parse_smartctl
@@ -33,6 +35,60 @@ from app.smart_info import parse_smartctl
 _NVIDIA_SMI = (shutil.which("nvidia-smi")
                if os.path.isdir("/proc/driver/nvidia") or not os.path.isdir("/sys/module/nouveau")
                else None)
+
+# NVIDIA cards are read through NVML (app/nvml.py) where the driver's library loads, and
+# through nvidia-smi otherwise. Each nvidia-smi start costs about 40 ms of CPU: its
+# per-process numbers and dmon samples (engines, PCIe traffic) are then read at most this
+# often. The per-process numbers are shared in any case: the process list and the VMs
+# tab both want them, and NVML hands each sample out only once.
+NVIDIA_SLOW_MAX_AGE = 2.0
+_slow_cache_lock = threading.Lock()
+_slow_cache: dict[tuple, tuple[float, object]] = {}
+
+
+def _slow_reading(key: tuple, read):
+    """read(), or a copy of its result from a call with the same key within
+    NVIDIA_SLOW_MAX_AGE. None and exceptions are passed on and not remembered."""
+    with _slow_cache_lock:
+        cached = _slow_cache.get(key)
+        if cached is not None and time.monotonic() - cached[0] < NVIDIA_SLOW_MAX_AGE:
+            return copy.deepcopy(cached[1])
+    value = read()
+    if value is not None:
+        with _slow_cache_lock:
+            _slow_cache[key] = (time.monotonic(), copy.deepcopy(value))
+    return value
+
+
+def _nvidia_output(args: list[str], timeout: float) -> str:
+    """check_output(args) of an nvidia-smi command, through _slow_reading."""
+    return _slow_reading(("nvidia-smi", *args), lambda: subprocess.check_output(
+        args, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+        stderr=subprocess.DEVNULL))
+
+
+def clear_nvidia_cache() -> None:
+    with _slow_cache_lock:
+        _slow_cache.clear()
+
+
+def _nvml():
+    """NVML where NVIDIA cards are read at all (see _NVIDIA_SMI), None to use nvidia-smi."""
+    return nvml.load() if _NVIDIA_SMI else None
+
+
+def _nvml_row(library, index: int) -> dict | None:
+    """What _parse_nvidia_row makes of the _NVIDIA_FIELDS row of this GPU, from NVML."""
+    result = library.stats(index)
+    if result is None:
+        return None
+    link = library.pcie_link(index)
+    if link is not None:
+        result["pcie"] = _pcie_link_info(*link)
+    else:
+        result |= {"pcie": {}, "gtt_used_mb": None, "gtt_total_mb": None}
+    return result
+
 
 _DRM_DRIVER_RE = re.compile(r"^drm-driver:\s+(\S+)", re.MULTILINE)
 _DRM_PDEV_RE = re.compile(r"^drm-pdev:\s+(\S+)", re.MULTILINE)
@@ -235,6 +291,76 @@ class DrmClientCache:
             self._next_rescan = now + self._rescan_seconds
         return self._fd_map
 
+    def forget_duplicates(self, fdinfo: list) -> None:
+        """Keeps one fd per DRM client of what was just read from fd_map().
+
+        A process often holds the same client through several fds, and on amdgpu every
+        fdinfo read walks all buffers of the client in the kernel: a browser or the
+        compositor cost milliseconds each. The other fds are found again on the next
+        rescan, should the one kept be closed."""
+        for pid_str, entries in fdinfo:
+            seen: set[tuple] = set()
+            keep = []
+            for fd, content in entries:
+                key = _drm_client_key(content, fd)
+                if key not in seen:
+                    seen.add(key)
+                    keep.append(fd)
+            if pid_str in self._fd_map:
+                self._fd_map[pid_str] = keep
+
+
+def _drm_client_key(content: str, fd: str) -> tuple[str | None, str]:
+    """(drm-pdev, drm-client-id) of one fdinfo text: the same for every fd of one client."""
+    pdev_match = _DRM_PDEV_RE.search(content)
+    client_match = _DRM_CLIENT_ID_RE.search(content)
+    return (pdev_match.group(1).lower() if pdev_match else None,
+            client_match.group(1) if client_match else f"fd:{fd}")
+
+
+# How old a reading of the GPU clients may be when another worker asks for it. The
+# performance page asks every 0.5 s and must get a fresh one; the process list, the
+# Docker tab and the remote server take one of these if it is recent enough.
+_DRM_SHARED_MAX_AGE = 0.4
+
+
+class SharedDrmReading:
+    """The fdinfo of every GPU client, read once for all workers that want it.
+
+    The process list, the GPU graphs, the Docker tab and the server mode each read all
+    GPU clients by themselves before, each with its own search of /proc. Thread-safe:
+    a caller that comes while another one reads waits for that reading."""
+
+    def __init__(self, max_age: float = _DRM_SHARED_MAX_AGE,
+                 rescan_seconds: float = _DRM_RESCAN_SECONDS):
+        self._max_age = max_age
+        self._cache = DrmClientCache(rescan_seconds)
+        self._lock = threading.Lock()
+        self._last: tuple[float, list] | None = None
+
+    def read(self) -> tuple[float, list]:
+        """(monotonic time of the reading, [(pid, [(fd, fdinfo text), ...]), ...])."""
+        with self._lock:
+            now = time.monotonic()
+            if self._last is not None and now - self._last[0] < self._max_age:
+                return self._last
+            fdinfo = list(_drm_fdinfo_by_pid(self._cache.fd_map()))
+            self._cache.forget_duplicates(fdinfo)
+            self._last = (now, fdinfo)
+            return self._last
+
+
+_shared_drm: SharedDrmReading | None = None
+_shared_drm_lock = threading.Lock()
+
+
+def shared_drm_reading() -> SharedDrmReading:
+    global _shared_drm
+    with _shared_drm_lock:
+        if _shared_drm is None:
+            _shared_drm = SharedDrmReading()
+        return _shared_drm
+
 
 class GpuMonitor:
     """Best-effort per-process GPU usage (core % + VRAM in MB).
@@ -246,14 +372,14 @@ class GpuMonitor:
     between two polls, so it only becomes meaningful after the first poll.
     """
 
-    _drm_cache: DrmClientCache | None = None  # None: search all of /proc on every poll
+    _drm_reading: SharedDrmReading | None = None  # None: search all of /proc on every poll
 
     def __init__(self):
         self._nvidia = _NVIDIA_SMI
         # pid -> (time, busy ns, xe cycles, xe total cycles)
         self._prev_busy: dict[int, tuple[float, int, int, int]] = {}
         self._backend_available = bool(self._nvidia) or self._probe_drm_fdinfo()
-        self._drm_cache = DrmClientCache()
+        self._drm_reading = shared_drm_reading()
 
     def available(self) -> bool:
         return self._backend_available
@@ -292,12 +418,16 @@ class GpuMonitor:
         return usage
 
     def _poll_nvidia(self) -> dict[int, dict]:
+        library = _nvml()
+        if library is not None:
+            return _slow_reading(("nvml-processes",), lambda: library.processes(
+                list(range(library.device_count())))) or {}
+        return self._poll_nvidia_smi()
+
+    def _poll_nvidia_smi(self) -> dict[int, dict]:
         usage: dict[int, dict] = {}
         try:
-            out = subprocess.check_output(
-                [self._nvidia, "pmon", "-c", "1", "-s", "u"],
-                text=True, encoding="utf-8", errors="replace", timeout=3, stderr=subprocess.DEVNULL,
-            )
+            out = _nvidia_output([self._nvidia, "pmon", "-c", "1", "-s", "u"], timeout=3)
             for line in out.splitlines():
                 if not line or line.startswith("#"):
                     continue
@@ -319,11 +449,8 @@ class GpuMonitor:
             pass
 
         try:
-            out = subprocess.check_output(
-                [self._nvidia, "--query-compute-apps=pid,used_memory",
-                 "--format=csv,noheader,nounits"],
-                text=True, encoding="utf-8", errors="replace", timeout=3, stderr=subprocess.DEVNULL,
-            )
+            out = _nvidia_output([self._nvidia, "--query-compute-apps=pid,used_memory",
+                                  "--format=csv,noheader,nounits"], timeout=3)
             for line in out.splitlines():
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) != 2:
@@ -340,11 +467,13 @@ class GpuMonitor:
         return usage
 
     def _poll_drm_fdinfo(self) -> dict[int, dict]:
-        now = time.monotonic()
+        if self._drm_reading is not None:
+            now, fdinfo = self._drm_reading.read()
+        else:
+            now, fdinfo = time.monotonic(), _drm_fdinfo_by_pid()
         result: dict[int, dict] = {}
 
-        fd_map = self._drm_cache.fd_map() if self._drm_cache is not None else None
-        for pid_str, entries in _drm_fdinfo_by_pid(fd_map):
+        for pid_str, entries in fdinfo:
             pid = int(pid_str)
             vram_kib = 0.0
             busy_ns = cycles = total_cycles = 0
@@ -736,6 +865,12 @@ def _nvidia_query_all() -> dict[int, dict] | None:
     """_parse_nvidia_row for every NVIDIA GPU from one nvidia-smi call, None if it fails."""
     if not _NVIDIA_SMI:
         return None
+    library = _nvml()
+    if library is not None:
+        rows = {index: row for index in range(library.device_count())
+                if (row := _nvml_row(library, index)) is not None}
+        if rows:
+            return rows
     for fields in (_NVIDIA_FIELDS, _NVIDIA_LEGACY_FIELDS):
         try:
             out = subprocess.check_output(
@@ -755,10 +890,20 @@ def _nvidia_query_all() -> dict[int, dict] | None:
 
 
 def _nvidia_engines_all(indices: list[int]) -> dict[int, dict] | None:
-    """dmon sample (_parse_nvidia_dmon) of the given NVIDIA GPUs; one dmon call per 16 GPUs, which run
-    side by side since each one samples for about a second."""
+    """dmon sample (_parse_nvidia_dmon) of the given NVIDIA GPUs: from NVML, else one dmon
+    call per 16 GPUs, which run side by side since each one samples for about a second."""
     if not _NVIDIA_SMI or not indices:
         return None
+    library = _nvml()
+    if library is not None:
+        engines = {index: sample for index in indices
+                   if (sample := library.engines(index)) is not None}
+        if engines:
+            return engines
+    return _slow_reading(("dmon", *indices), lambda: _read_nvidia_engines(indices))
+
+
+def _read_nvidia_engines(indices: list[int]) -> dict[int, dict] | None:
     chunks = [indices[start:start + _NVIDIA_DMON_MAX_GPUS]
               for start in range(0, len(indices), _NVIDIA_DMON_MAX_GPUS)]
     processes = []
@@ -879,22 +1024,20 @@ def _numbered_sensors(hwmon_dir: str, kind: str) -> list[str]:
     return sorted(paths, key=lambda path: int(re.search(r"(\d+)_input$", path).group(1)))
 
 
-def _scan_drm_clients(fd_map: dict[str, list[str]] | None = None) -> list[tuple[str | None, dict]]:
+def _scan_drm_clients(fd_map: dict[str, list[str]] | None = None,
+                      fdinfo: list | None = None) -> list[tuple[str | None, dict]]:
     """(drm-pdev or None, _parse_drm_fdinfo counters) of every DRM client of every process,
     deduped by client: a client opened through several fds is listed once. `fd_map`: see
-    _drm_fdinfo_by_pid."""
+    _drm_fdinfo_by_pid; `fdinfo`: a SharedDrmReading.read() to use instead of reading."""
     clients = []
-    for _pid_str, entries in _drm_fdinfo_by_pid(fd_map):
-        seen_clients: set[str] = set()
+    for _pid_str, entries in (fdinfo if fdinfo is not None else _drm_fdinfo_by_pid(fd_map)):
+        seen_clients: set[tuple] = set()
         for fd, content in entries:
-            pdev_match = _DRM_PDEV_RE.search(content)
-            pdev = pdev_match.group(1).lower() if pdev_match else None
-            client_match = _DRM_CLIENT_ID_RE.search(content)
-            client_id = f"{pdev}:{client_match.group(1) if client_match else fd}"
-            if client_id in seen_clients:
+            key = _drm_client_key(content, fd)
+            if key in seen_clients:
                 continue
-            seen_clients.add(client_id)
-            clients.append((pdev, _parse_drm_fdinfo(content)))
+            seen_clients.add(key)
+            clients.append((key[0], _parse_drm_fdinfo(content)))
     return clients
 
 
@@ -936,7 +1079,11 @@ def poll_gpus(monitors: list, drm_cache: DrmClientCache | None = None) -> list:
         shared["nvidia_stats"] = _nvidia_query_all()
         if shared["nvidia_stats"] is not None:
             shared["nvidia_engines"] = _nvidia_engines_all(nvidia_indices) or {}
-    if sysfs_count > 1 or (sysfs_count and drm_cache is not None):
+    if isinstance(drm_cache, SharedDrmReading):
+        if sysfs_count:
+            shared["drm_time"], fdinfo = drm_cache.read()
+            shared["drm_clients"] = _scan_drm_clients(fdinfo=fdinfo)
+    elif sysfs_count > 1 or (sysfs_count and drm_cache is not None):
         shared["drm_clients"] = _scan_drm_clients(drm_cache.fd_map() if drm_cache else None)
     snapshots = []
     for monitor in monitors:
@@ -944,7 +1091,7 @@ def poll_gpus(monitors: list, drm_cache: DrmClientCache | None = None) -> list:
             kwargs = {key: shared[key] for key in ("nvidia_stats", "nvidia_engines")
                       if key in shared}
         elif getattr(monitor, "_card_path", None):
-            kwargs = {key: shared[key] for key in ("drm_clients",) if key in shared}
+            kwargs = {key: shared[key] for key in ("drm_clients", "drm_time") if key in shared}
         else:
             kwargs = {}
         snapshots.append(monitor.poll(**kwargs))
@@ -1000,7 +1147,7 @@ class GpuSystemMonitor:
         return uncore[0] if len(uncore) == 1 else None
 
     def poll(self, nvidia_stats: dict | None = None, nvidia_engines: dict | None = None,
-             drm_clients: list | None = None) -> dict | None:
+             drm_clients: list | None = None, drm_time: float | None = None) -> dict | None:
         """Current stats; poll_gpus() hands in what it already read for all GPUs at once
         (_nvidia_query_all, _nvidia_engines_all, _scan_drm_clients)."""
         if self._nvidia:
@@ -1018,7 +1165,7 @@ class GpuSystemMonitor:
                 usage = (self._collect_drm_usage(self._pci_slot, self._only_drm_card)
                          if drm_clients is None
                          else _sum_drm_usage(drm_clients, self._pci_slot, self._only_drm_card))
-                result["engines"] = self._poll_sysfs_engines(usage)
+                result["engines"] = self._poll_sysfs_engines(usage, drm_time)
                 if result["vram_used_mb"] is None and usage["vram_kib"] is not None:
                     # Intel Arc has no mem_info_vram_used: add up what its clients hold.
                     result["vram_used_mb"] = usage["vram_kib"] / 1024
@@ -1068,6 +1215,11 @@ class GpuSystemMonitor:
         return info
 
     def _poll_nvidia(self) -> dict | None:
+        library = _nvml()
+        if library is not None and self._nvidia_index is not None:
+            result = _nvml_row(library, self._nvidia_index)
+            if result is not None:
+                return _with_nvidia_dmon(result, self._poll_nvidia_dmon())
         # Older drivers lack the PCIe fields: they get the legacy query.
         for fields in (_NVIDIA_FIELDS, _NVIDIA_LEGACY_FIELDS):
             try:
@@ -1083,17 +1235,20 @@ class GpuSystemMonitor:
         return None
 
     def _poll_nvidia_dmon(self) -> dict:
+        library = _nvml()
+        if library is not None and self._nvidia_index is not None:
+            sample = library.engines(self._nvidia_index)
+            if sample is not None:
+                return sample
         try:
-            out = subprocess.check_output(
-                self._nvidia_command("dmon", "-c", "1", "-s", "ut"),
-                text=True, timeout=2, stderr=subprocess.DEVNULL,
-            )
+            out = _nvidia_output(self._nvidia_command("dmon", "-c", "1", "-s", "ut"), timeout=2)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
             return {}
         return next(iter(_parse_nvidia_dmon(out).values()), {})
 
-    def _poll_sysfs_engines(self, usage: dict) -> dict[str, float]:
-        now = time.monotonic()
+    def _poll_sysfs_engines(self, usage: dict, now: float | None = None) -> dict[str, float]:
+        """`now`: when `usage` was read, if not just now (a shared reading)."""
+        now = time.monotonic() if now is None else now
         prev = self._prev_engine_usage
         engines: dict[str, float] = {}
         if prev is not None and self._prev_engine_time is not None:
@@ -1228,9 +1383,31 @@ class StoppableWorker(QThread):
         self._stop_event = threading.Event()
         self._child_lock = threading.Lock()
         self._child: subprocess.Popen | None = None
+        # set_paused(): a worker whose tab is hidden skips its rounds (see _wait_turn).
+        self._paused = threading.Event()
+        self._wake = threading.Event()
+
+    def set_paused(self, paused: bool) -> None:
+        """Paused while nobody sees the rows; resuming starts the next round at once."""
+        if paused:
+            self._paused.set()
+        elif self._paused.is_set():
+            self._paused.clear()
+            self._wake.set()
+
+    def is_paused(self) -> bool:
+        return self._paused.is_set()
+
+    def _wait_turn(self, seconds: float) -> bool:
+        """Waits `seconds`, or less once set_paused(False) or stop() is called.
+        True when the worker is to stop."""
+        self._wake.wait(seconds)
+        self._wake.clear()
+        return self._stop_event.is_set()
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake.set()
         # SIGTERM first: sudo forwards it to its root child, SIGKILL would orphan it.
         self._signal_child(kill=False)
         if not self.wait(3000):
@@ -1287,7 +1464,7 @@ class GpuSystemWorker(StoppableWorker):
         super().__init__(parent)
         self._interval = interval
         self._monitors = [GpuSystemMonitor(gpu) for gpu in list_gpus()]
-        self._drm_cache = DrmClientCache()
+        self._drm_cache = shared_drm_reading()
 
     @property
     def gpu_count(self) -> int:
@@ -2172,17 +2349,25 @@ class ProcessNetworkSampler:
     the column header shows the exact total of the network adapters instead."""
 
     def __init__(self):
+        # The kernel's socket counters directly (netlink): ss costs about 60 ms of CPU
+        # per call. ss only where netlink does not work.
+        self._netlink = tcp_diag.TcpSocketReader() if tcp_diag.available() else None
         self._ss = shutil.which("ss")
-        self._previous: dict[tuple[str, str], tuple[int, int]] | None = None
+        self._previous: dict | None = None
         self._previous_time = 0.0
 
     def available(self) -> bool:
-        return self._ss is not None
+        return self._netlink is not None or self._ss is not None
 
-    def poll(self) -> dict[int, float]:
-        """pid -> Mbit/s since the last call; empty on the first call."""
+    def _read_sockets(self) -> dict | None:
+        """socket -> (pid or None, bytes sent + received); None if it can't be read."""
+        if self._netlink is not None:
+            try:
+                return self._netlink.read()
+            except OSError:
+                self._netlink = None
         if self._ss is None:
-            return {}
+            return None
         try:
             text = subprocess.run(
                 # Linux cuts process names at 15 bytes, also in the middle of a character.
@@ -2190,40 +2375,124 @@ class ProcessNetworkSampler:
                 errors="replace", timeout=2,
             ).stdout
         except (subprocess.TimeoutExpired, OSError):
+            return None
+        return parse_ss_sockets(text)
+
+    def poll(self) -> dict[int, float]:
+        """pid -> Mbit/s since the last call; empty on the first call."""
+        current = self._read_sockets()
+        if current is None:
             return {}
         now = time.monotonic()
-        current = parse_ss_sockets(text)
         previous, elapsed = self._previous, now - self._previous_time
         self._previous, self._previous_time = current, now
         if previous is None or elapsed <= 0:
             return {}
         moved: dict[int, int] = {}
         for key, (pid, total) in current.items():
+            if pid is None:
+                continue  # owner not found (yet): remembered for the next call
             before = previous.get(key)
-            # A socket opened since the last call moved all its bytes in this interval.
-            delta = total - before[1] if before and before[0] == pid else total
+            # A socket opened since the last call moved all its bytes in this interval;
+            # one whose owner was only found now moved what it moved since the last call.
+            delta = total - before[1] if before and before[0] in (pid, None) else total
             if delta > 0:
                 moved[pid] = moved.get(pid, 0) + delta
         return {pid: value * 8 / elapsed / 1_000_000 for pid, value in moved.items()}
 
 
-def _process_swap_mb(pid: int) -> float | None:
-    """Swap used by one process. /proc/<pid>/status is world-readable; kernel threads have
-    no VmSwap line and no swap."""
+def process_and_thread_count(proc_base: str = "/proc") -> tuple[int, int]:
+    """Number of processes and of threads, without reading every process: the threads
+    are the scheduler's task count in loadavg ("1/1234")."""
     try:
-        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as status:
-            for line in status:
-                if line.startswith("VmSwap:"):
-                    return int(line.split()[1]) / 1024
-    except (OSError, ValueError, IndexError):
+        processes = sum(1 for name in os.listdir(proc_base) if name.isdigit())
+    except OSError:
+        processes = 0
+    try:
+        with open(f"{proc_base}/loadavg", encoding="ascii") as loadavg:
+            threads = int(loadavg.read().split()[3].split("/")[1])
+    except (OSError, IndexError, ValueError):
+        threads = 0
+    return processes, threads
+
+
+_CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+# The state letters of /proc/<pid>/stat as psutil names them.
+_PROC_STATUSES = {
+    "R": "running", "S": "sleeping", "D": "disk-sleep", "T": "stopped", "t": "tracing-stop",
+    "Z": "zombie", "X": "dead", "x": "dead", "K": "wake-kill", "W": "waking", "I": "idle",
+    "P": "parked",
+}
+
+
+def _read_process_stat(pid: int) -> tuple[str, str, float, int, int] | None:
+    """(name, status, CPU seconds, start time in ticks, resident bytes) of one process
+    from /proc/<pid>/stat; None once it is gone. What psutil reads two files for, at a
+    fraction of its cost per process."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as stat:
+            data = stat.read()
+    except OSError:
         return None
-    return 0.0
+    # The name may hold spaces and brackets: it ends at the last ")".
+    name_start, name_end = data.find(b"("), data.rfind(b")")
+    if name_start < 0 or name_end < name_start:
+        return None
+    fields = data[name_end + 2:].split()
+    try:
+        state = fields[0].decode("ascii", "replace")
+        cpu_seconds = (int(fields[11]) + int(fields[12])) / _CLOCK_TICKS
+        start_ticks = int(fields[19])
+        rss = int(fields[21]) * _PAGE_SIZE
+    except (IndexError, ValueError):
+        return None
+    name = data[name_start + 1:name_end].decode("utf-8", "replace")
+    return name, _PROC_STATUSES.get(state, state), cpu_seconds, start_ticks, rss
+
+
+def _status_field(data: bytes, key: bytes) -> int | None:
+    """The first number after `key` in a /proc status file, None without that line."""
+    start = data.find(key)
+    if start < 0:
+        return None
+    end = data.find(b"\n", start + 1)
+    return int(data[start + len(key):end if end >= 0 else None].split()[0])
+
+
+def _process_status(pid: int) -> tuple[int | None, int | None, float, int] | None:
+    """(real uid, threads, swap in MB, resident bytes) of one process from
+    /proc/<pid>/status, which is world-readable; None if it can't be read. Kernel
+    threads have no VmSwap/VmRSS line and no memory. VmRSS is exact, like statm; the
+    rss field of /proc/<pid>/stat can be off by a megabyte or two."""
+    try:
+        with open(f"/proc/{pid}/status", "rb") as status:
+            data = b"\n" + status.read()  # every key, the first line's too, after a \n
+    except OSError:
+        return None
+    try:
+        uid = _status_field(data, b"\nUid:")
+        threads = _status_field(data, b"\nThreads:")
+        swap = _status_field(data, b"\nVmSwap:")
+        rss_kib = _status_field(data, b"\nVmRSS:")
+    except (ValueError, IndexError):
+        return None
+    swap = swap / 1024 if swap is not None else 0.0
+    return uid, threads, swap, (rss_kib or 0) * 1024
+
+
+def _process_swap_mb(pid: int) -> float | None:
+    """Swap used by one process; None if it can't be read."""
+    fields = _process_status(pid)
+    return fields[2] if fields is not None else None
 
 
 class ProcessWorker(StoppableWorker):
     """Polls all processes in a background thread and emits ready-to-display rows."""
 
     rowsReady = Signal(list)
+    # (processes, threads) while paused, for the status bar.
+    countsReady = Signal(int, int)
 
     def __init__(self, interval: float = 1.0, parent=None):
         super().__init__(parent)
@@ -2240,9 +2509,31 @@ class ProcessWorker(StoppableWorker):
         self._disk_bytes: dict[int, tuple[int, float]] = {}
         # uid -> name: psutil asks the user database again for every process and round.
         self._usernames: dict[int, str] = {}
+        # pid -> (CPU seconds, time, start ticks) of the previous round, for CPU %.
+        self._cpu_times: dict[int, tuple[float, float, int]] = {}
+        # (pid, start ticks) -> full name of a process whose 15-byte name was cut.
+        self._long_names: dict[tuple[int, int], str] = {}
 
-    def _username(self, proc: psutil.Process) -> str:
-        uid = proc.uids().real
+    def _cpu_percent(self, pid: int, cpu_seconds: float, start_ticks: int) -> float:
+        """Like psutil's cpu_percent(interval=None): % of one CPU since the last round,
+        0.0 the first time (or when the pid now belongs to another process)."""
+        now = time.monotonic()
+        previous = self._cpu_times.get(pid)
+        self._cpu_times[pid] = (cpu_seconds, now, start_ticks)
+        if previous is None or previous[2] != start_ticks or now <= previous[1]:
+            return 0.0
+        return max(0.0, (cpu_seconds - previous[0]) / (now - previous[1]) * 100)
+
+    def _long_name(self, proc: psutil.Process, start_ticks: int) -> str:
+        key = (proc.pid, start_ticks)
+        name = self._long_names.get(key)
+        if name is None:
+            name = self._long_names[key] = proc.name()
+        return name
+
+    def _username(self, proc: psutil.Process, uid: int | None = None) -> str:
+        if uid is None:
+            uid = proc.uids().real
         name = self._usernames.get(uid)
         if name is None:
             try:
@@ -2263,36 +2554,52 @@ class ProcessWorker(StoppableWorker):
         # real reading is accurate instead of blocking. A short warm-up delay
         # (well under the refresh interval) lets the first real values show up
         # almost immediately instead of waiting a full interval for nothing.
-        self._sync_process_table()
-        for proc in self._procs.values():
-            try:
-                proc.cpu_percent(interval=None)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-        if self._stop_event.wait(0.25):
-            return
-
+        primed = False
         while not self._stop_event.is_set():
-            if self._consumed.is_set():
+            if self.is_paused():
+                # Nobody sees the list: only the two numbers of the status bar, which
+                # cost two small reads instead of a pass over every process.
+                primed = False
+                self.countsReady.emit(*process_and_thread_count())
+            elif not primed:
+                self._prime()
+                primed = True
+                if self._wait_turn(0.25):
+                    return
+                continue
+            elif self._consumed.is_set():
                 self._sync_process_table()
                 rows = self._collect_rows()
                 self._consumed.clear()
                 self.rowsReady.emit(rows)
-            self._stop_event.wait(self._interval)
+            if self._wait_turn(self._interval):
+                return
+
+    def _prime(self) -> None:
+        """CPU % since now: after a pause the first value would be the average of it."""
+        self._sync_process_table()
+        for pid in self._procs:
+            stat = _read_process_stat(pid)
+            if stat is not None:
+                self._cpu_percent(pid, stat[2], stat[3])
 
     def _sync_process_table(self) -> None:
         current_pids = set(psutil.pids())
         known_pids = set(self._procs.keys())
 
-        for pid in known_pids - current_pids:
+        gone = known_pids - current_pids
+        for pid in gone:
             self._procs.pop(pid, None)
             self._disk_bytes.pop(pid, None)
+            self._cpu_times.pop(pid, None)
+        if gone and self._long_names:
+            self._long_names = {key: name for key, name in self._long_names.items()
+                                if key[0] in current_pids}
 
         for pid in current_pids - known_pids:
             try:
-                proc = psutil.Process(pid)
-                proc.cpu_percent(interval=None)  # prime, non-blocking
-                self._procs[pid] = proc
+                # CPU % starts with the first round that sees it (see _cpu_percent).
+                self._procs[pid] = psutil.Process(pid)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
@@ -2303,18 +2610,24 @@ class ProcessWorker(StoppableWorker):
         has_network = self._network.available()
         rows: list[ProcessRow] = []
         for pid, proc in list(self._procs.items()):
+            stat = _read_process_stat(pid)
+            fields = _process_status(pid)
+            if stat is None:
+                self._procs.pop(pid, None)
+                continue
+            comm, status, cpu_seconds, start_ticks, rss = stat
+            cpu = self._cpu_percent(pid, cpu_seconds, start_ticks)
+            uid, threads, swap, status_rss = fields or (None, None, None, None)
             try:
-                with proc.oneshot():
-                    name = proc.name()
-                    username = self._username(proc)
-                    status = proc.status()
-                    cpu = proc.cpu_percent(interval=None)
-                    mem = proc.memory_info().rss / (1024 * 1024)
+                # Linux keeps 15 bytes of the name: psutil completes longer ones.
+                name = comm if len(comm) < 15 else self._long_name(proc, start_ticks)
+                username = self._username(proc, uid)
+                if threads is None:
                     threads = proc.num_threads()
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 self._procs.pop(pid, None)
                 continue
-            swap = _process_swap_mb(pid)
+            mem = (status_rss if status_rss is not None else rss) / (1024 * 1024)
             disk = self._disk_rate(pid, proc)
             gpu_info = gpu_usage.get(pid)
             rows.append(
@@ -2455,15 +2768,20 @@ class DockerWorker(StoppableWorker):
             return
         try:
             while not self._stop_event.is_set():
+                if self.is_paused():
+                    # The tab is hidden: set_paused(False) ends the wait at once.
+                    if self._wait_turn(max(0.1, self._interval)):
+                        return
+                    continue
                 rows, error = self._collect_rows()
                 if self._stop_event.is_set():
                     return
                 if error:
                     self.unavailable.emit(error)
-                    self._stop_event.wait(max(_DOCKER_RETRY_SECONDS, self._interval))
+                    self._wait_turn(max(_DOCKER_RETRY_SECONDS, self._interval))
                     continue
                 self.rowsReady.emit(rows)
-                self._stop_event.wait(max(0.1, self._interval))
+                self._wait_turn(max(0.1, self._interval))
         except WorkerStopped:
             pass
 

@@ -54,7 +54,10 @@ def vm_row_from_dict(data: dict) -> VmRow:
 
 
 _PVESH = shutil.which("pvesh") or ("/usr/bin/pvesh" if os.path.exists("/usr/bin/pvesh") else None)
-_RESOURCES_MAX_AGE = 4.0  # pvestatd updates them every ~10 s anyway
+# pvesh starts a Perl interpreter that takes about half a second of CPU, and pvestatd
+# updates what it reports only every ~10 s anyway. The CPU of running guests comes from
+# their cgroups on every poll.
+_RESOURCES_MAX_AGE = 10.0
 _RETRY_SECONDS = 5.0
 _CGROUP_ROOT = "/sys/fs/cgroup"
 _QEMU_CONFIG_DIR = "/etc/pve/qemu-server"
@@ -259,15 +262,20 @@ class VmWorker(StoppableWorker):
             return
         try:
             while not self._stop_event.is_set():
+                if self.is_paused():
+                    # The tab is hidden: set_paused(False) ends the wait at once.
+                    if self._wait_turn(max(0.1, self._interval)):
+                        return
+                    continue
                 rows, error = self._collect_rows()
                 if self._stop_event.is_set():
                     return
                 if error:
                     self.unavailable.emit(error)
-                    self._stop_event.wait(max(_RETRY_SECONDS, self._interval))
+                    self._wait_turn(max(_RETRY_SECONDS, self._interval))
                     continue
                 self.rowsReady.emit(rows)
-                self._stop_event.wait(max(0.1, self._interval))
+                self._wait_turn(max(0.1, self._interval))
         except WorkerStopped:
             pass
 

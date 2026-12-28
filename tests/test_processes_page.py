@@ -318,7 +318,7 @@ class SwapResultTextTest(unittest.TestCase):
 
 class ProcessSwapTest(unittest.TestCase):
     def read_with(self, content):
-        with mock.patch("builtins.open", mock.mock_open(read_data=content)):
+        with mock.patch("builtins.open", mock.mock_open(read_data=content.encode())):
             return _process_swap_mb(1)
 
     def test_reads_the_swap_line_in_mb(self):
@@ -356,6 +356,7 @@ class ProcessNetworkTest(unittest.TestCase):
 
     def test_rate_counts_what_moved_since_the_last_call(self):
         sampler = ProcessNetworkSampler()
+        sampler._netlink = None  # the ss fallback
         sampler._ss = "ss"
         later = SS_OUTPUT.replace("bytes_received:900", "bytes_received:125900")
         outputs = iter([SS_OUTPUT, later])
@@ -376,6 +377,7 @@ class ProcessNetworkTest(unittest.TestCase):
                            "\\t cubic bytes_sent:1 bytes_received:1\\n'\n")
             os.chmod(script, 0o755)
             sampler = ProcessNetworkSampler()
+            sampler._netlink = None  # the ss fallback
             sampler._ss = script
             self.assertEqual(sampler.poll(), {})
             self.assertEqual(sampler._previous, {("1.1.1.1:1", "2.2.2.2:2"): (42, 2)})

@@ -36,6 +36,7 @@ English and German; it follows your system language and can be switched in the s
 - [Remote monitoring (server mode)](#remote-monitoring-server-mode)
 - [Benchmarks](#benchmarks)
 - [Hardware data notes](#hardware-data-notes)
+- [CPU use of Lintask itself](#cpu-use-of-lintask-itself)
 - [Custom styling (QSS)](#custom-styling-qss)
 - [Security](#security)
 - [Development](#development)
@@ -389,7 +390,7 @@ sudo apt install ./dist/lintask_*.deb
 
 `build-deb.sh` only needs `dpkg-deb` (package `dpkg`, part of every Debian-based
 system); no `debhelper`, no `venv`, no `pip`. It prints the name of the finished file,
-e.g. `dist/lintask_1.3.6+20261216.1200.g5443f1f_all.deb` (the version contains
+e.g. `dist/lintask_1.3.7+20261228.1200.g426bb60_all.deb` (the version contains
 the build time and the Git commit; pass your own with `./build-deb.sh 1.2.3`). If
 `dist/` already holds older builds, install the file the script printed instead of
 using the `*` wildcard.
@@ -1371,6 +1372,29 @@ than guessed.
 - **Per-process GPU usage** comes from `nvidia-smi` on NVIDIA and otherwise from the
   kernel's DRM fdinfo interface (amdgpu, i915, xe, nouveau).
 
+## CPU use of Lintask itself
+
+Only the tab in front collects its data. The process list, Docker, VMs and sensors
+stop reading while another tab is open and refresh as soon as you switch back; the
+status bar keeps counting processes and threads from two small files. The graphs of
+the performance tab keep running in the background, as in the Windows Task Manager.
+
+Measured on a Ryzen 9 5950X with about 700 processes: 3 to 5 % of one core on most
+tabs, about 18 % on the processes tab.
+
+If Lintask uses much more on your computer, run
+
+```bash
+lintask --cpu-report
+```
+
+(from a cloned repository: `./run.sh --cpu-report`). It takes about two minutes,
+measures every data source on its own and then every tab of a hidden window with
+default settings, and saves the result to `~/lintask-cpu-report.txt`. Attach that
+file to the issue. The report lists the GPU clients with the time it takes to read
+each one, the processes tab with its parts, and the share of one core per tab. It
+changes nothing on the computer.
+
 ## Custom styling (QSS)
 
 **Settings → Custom style (QSS)** accepts Qt Style Sheet rules. Pick a
@@ -1434,6 +1458,8 @@ Project layout:
 | `app/main_window.py` | Main window, menus, Windows 10 / 11 stylesheets |
 | `app/themes.py` | Color schemes; a new scheme only needs a few base colors plus five chart colors |
 | `app/system_info.py` | All data collection (processes, hardware, disks, GPU, Docker, autostart) |
+| `app/tcp_diag.py` | Byte counters of the TCP sockets over netlink, for the network column |
+| `app/cpu_report.py` | `lintask --cpu-report` |
 | `app/vm_info.py` | Proxmox VE guests for the VMs tab: list, live CPU, GPU use by cgroup, passed-through cards |
 | `app/remote_server.py`, `app/remote_client.py` | Server mode and its client |
 | `app/history.py` | History: SQLite store, sampling and recording, free of Qt |
@@ -1481,8 +1507,8 @@ When all of them pass, the release job publishes a GitHub Release with every
 package and a `SHA256SUMS` file attached:
 
 ```bash
-git tag v1.3.6
-git push origin v1.3.6
+git tag v1.3.7
+git push origin v1.3.7
 ```
 
 Every push to `main` and every manual run (**Actions** tab → *Build packages* →

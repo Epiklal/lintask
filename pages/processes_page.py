@@ -742,7 +742,20 @@ class ProcessesPage(QWidget):
     def _start_worker(self) -> None:
         self.worker = ProcessWorker(interval=self._interval, parent=self)
         self.worker.rowsReady.connect(self._on_rows_ready)
+        self.worker.countsReady.connect(self.statsChanged)
+        self.worker.set_paused(not self.isVisible())
         self.worker.start()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().showEvent(event)
+        if self.worker is not None:
+            self.worker.set_paused(False)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().hideEvent(event)
+        # Another tab is in front: the rows are collected again when this one comes back.
+        if self.worker is not None:
+            self.worker.set_paused(True)
 
     def _stop_worker(self) -> None:
         if self.worker is None:

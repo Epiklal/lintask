@@ -216,7 +216,19 @@ class DockerPage(QWidget):
         self.worker = DockerWorker(interval=self._interval, parent=self)
         self.worker.rowsReady.connect(self._on_rows_ready)
         self.worker.unavailable.connect(self._on_unavailable)
+        self.worker.set_paused(not self.isVisible())
         self.worker.start()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().showEvent(event)
+        if self.worker is not None:
+            self.worker.set_paused(False)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().hideEvent(event)
+        # Another tab is in front: the rows are collected again when this one comes back.
+        if self.worker is not None:
+            self.worker.set_paused(True)
 
     def set_remote_docker(self, rows: list[dict] | None, error: str = "") -> None:
         was_remote = self._remote_rows is not None

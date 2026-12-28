@@ -5,7 +5,7 @@
 #     sudo zypper install ./dist/lintask-*.noarch.rpm   (openSUSE)
 # PySide6 and psutil come as system packages, so no venv is needed.
 
-%{!?pkg_version: %global pkg_version 1.3.6}
+%{!?pkg_version: %global pkg_version 1.3.7}
 
 Name:           lintask
 Version:        %{pkg_version}
@@ -130,6 +130,21 @@ fi
 %config(noreplace) %attr(600,root,root) %{_sysconfdir}/default/%{name}-server
 
 %changelog
+* Mon Dec 28 2026 Epiklal <https://github.com/Epiklal> - 1.3.7-1
+- Lower CPU use: the Processes, Docker, VMs and Sensors tabs only read while
+  they are shown. With another tab open Lintask uses about 3% of one core
+  instead of about 30%.
+- AMD and Intel graphics: the per-program GPU files are read once for all
+  tabs instead of up to four times.
+- NVIDIA cards are read through NVML instead of starting nvidia-smi.
+- The network column reads TCP counters from the kernel instead of starting
+  ss, and the process list reads /proc directly.
+- New "lintask --cpu-report" measures every data source and tab and saves
+  the result to ~/lintask-cpu-report.txt.
+- Remote servers: fixed 0% CPU with several clients, stale values after
+  disconnecting and a crash when refreshing the autostart tab.
+- Autostart: "Disable" also works under KDE, Xfce and systemd.
+
 * Wed Dec 16 2026 Epiklal <https://github.com/Epiklal> - 1.3.6-1
 - Docker: Start, Stop, Restart and Remove run in the background; stopping a
   container no longer freezes the window for up to 10 seconds.
